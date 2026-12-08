@@ -1,11 +1,13 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { CheckCircle2, Download, LoaderCircle } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { useRouter } from "next/navigation";
 import { Button as AriaButton, Tooltip, TooltipTrigger } from "react-aria-components";
+import type { StrmCardAvailability } from "@/server/application/tmdb-metadata.service";
 import { AppDialog } from "./app-dialog";
+import { MovieStrmManagementButton } from "./movie-strm-management-button";
 import { PendingRequestRemovalButton } from "./pending-request-removal-button";
 import { mediaActionButtonVariants } from "./ui/media-action-button";
 
@@ -17,21 +19,7 @@ export interface RequestOptions {
 }
 type Source = { id: string; title: string; groupName: string | null };
 
-export function RequestButton({
-  type,
-  tmdbId,
-  compact = false,
-  iconOnly = false,
-  actionCell = false,
-  tooltip,
-  options,
-  allowOptions = false,
-  arrAvailable = true,
-  strmAvailable = false,
-  strmAlreadyAvailable = false,
-  strmImportPending = false,
-  initialState = "idle",
-}: {
+type RequestButtonProps = {
   type: "movie" | "series";
   tmdbId: number;
   compact?: boolean;
@@ -44,34 +32,128 @@ export function RequestButton({
   strmAvailable?: boolean;
   strmAlreadyAvailable?: boolean;
   strmImportPending?: boolean;
+  strmManageable?: boolean;
+  onStrmAvailabilityChange?: (availability: StrmCardAvailability) => void;
   initialState?: "idle" | "pending" | "existing" | "available";
+};
+
+export function RequestButton(props: RequestButtonProps) {
+  const router = useRouter();
+  const [availabilityCheck, setAvailabilityCheck] = useState<"import" | "removal" | null>(null);
+  const importPending = availabilityCheck === "import" || props.strmImportPending === true;
+  return (
+    <>
+      {(importPending || availabilityCheck === "removal") && (
+        <StrmImportPoller
+          key={availabilityCheck === "removal" ? "removal" : "import"}
+          type={props.type}
+          tmdbId={props.tmdbId}
+          onSettled={() => setAvailabilityCheck(null)}
+          onAvailability={props.onStrmAvailabilityChange}
+        />
+      )}
+      {props.actionCell && props.strmManageable ? (
+        <MovieStrmManagementButton
+          tmdbId={props.tmdbId}
+          card
+          onRemoved={props.onStrmAvailabilityChange ? () => setAvailabilityCheck("removal") : undefined}
+        >
+          {props.arrAvailable !== false && (
+            <AcquisitionRequestButton
+              type="movie"
+              tmdbId={props.tmdbId}
+              options={props.options}
+              allowOptions={props.allowOptions}
+              initialState={props.initialState}
+              downloadCopy
+            />
+          )}
+        </MovieStrmManagementButton>
+      ) : (
+        <AcquisitionRequestButton
+          {...props}
+          strmImportPending={!props.strmManageable && importPending}
+          onStrmRequested={() => {
+            setAvailabilityCheck("import");
+            if (!props.onStrmAvailabilityChange) router.refresh();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+export function StrmImportPoller({
+  type,
+  tmdbId,
+  onSettled,
+  onAvailability,
+}: {
+  type: RequestButtonProps["type"];
+  tmdbId: number;
+  onSettled?: () => void;
+  onAvailability?: (availability: StrmCardAvailability) => void;
 }) {
+  const router = useRouter();
+  const locale = useLocale();
+  const needsAvailability = Boolean(onAvailability);
+  const complete = useEffectEvent((availability: StrmCardAvailability | undefined) => {
+    onSettled?.();
+    if (availability && onAvailability) onAvailability(availability);
+    else router.refresh();
+  });
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ type, tmdbId: String(tmdbId), status: "import" });
+    if (needsAvailability) params.set("locale", locale);
+    let timer: ReturnType<typeof setTimeout>;
+    const check = async () => {
+      try {
+        const response = await fetch(`/api/requests/iptv?${params}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const result = (await response.json()) as { pending?: boolean; availability?: StrmCardAvailability };
+          if (!controller.signal.aborted && result.pending === false) {
+            complete(result.availability);
+            return;
+          }
+        }
+      } catch {
+        // Retry on the next poll.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => void check(), 5_000);
+    };
+    void check();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [locale, needsAvailability, tmdbId, type]);
+  return null;
+}
+
+function AcquisitionRequestButton({
+  type,
+  tmdbId,
+  compact = false,
+  iconOnly = false,
+  actionCell = false,
+  tooltip,
+  options,
+  allowOptions = false,
+  arrAvailable = true,
+  strmAvailable = false,
+  strmAlreadyAvailable = false,
+  strmImportPending: importPending = false,
+  initialState = "idle",
+  downloadCopy = false,
+  onStrmRequested,
+}: RequestButtonProps & { downloadCopy?: boolean; onStrmRequested?: () => void }) {
   const t = useTranslations("MediaRequest");
   const locale = useLocale();
   const router = useRouter();
-  const [waitingForJellyfin, setWaitingForJellyfin] = useState(strmImportPending);
-  useEffect(() => {
-    if (!waitingForJellyfin && !strmImportPending) return;
-    let cancelled = false;
-    const check = async () => {
-      try {
-        const response = await fetch(`/api/requests/iptv?type=${type}&tmdbId=${tmdbId}`, { cache: "no-store" });
-        const result = (await response.json()) as { pending?: boolean };
-        if (!cancelled && response.ok && result.pending === false) {
-          setWaitingForJellyfin(false);
-          router.refresh();
-        }
-      } catch {
-        /* The next poll can recover. */
-      }
-    };
-    void check();
-    const interval = window.setInterval(() => void check(), 5_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [router, strmImportPending, tmdbId, type, waitingForJellyfin]);
   const [pending, setPending] = useState(false);
   const [localState, setLocalState] = useState<"idle" | "pending" | "requested" | "existing" | "available">(
     initialState,
@@ -100,7 +182,9 @@ export function RequestButton({
   const [qualityProfileId, setQualityProfileId] = useState(
     options?.profiles.find((profile) => profile.id === options.defaultProfileId)?.id ?? options?.profiles[0]?.id,
   );
-  const [source, setSource] = useState<"arr" | "strm">(arrAvailable && initialState === "idle" ? "arr" : "strm");
+  const [source, setSource] = useState<"arr" | "strm">(
+    arrAvailable && (downloadCopy || initialState === "idle") ? "arr" : "strm",
+  );
   const [sources, setSources] = useState<Source[]>([]);
   const [sourceId, setSourceId] = useState<string>();
   const [secondarySourceId, setSecondarySourceId] = useState<string>();
@@ -124,6 +208,7 @@ export function RequestButton({
   }
   async function submit() {
     setPending(true);
+    const movieStrmRequest = source === "strm" && type === "movie";
     try {
       const response = await fetch(source === "strm" ? "/api/requests/iptv" : "/api/requests", {
         method: "POST",
@@ -147,14 +232,11 @@ export function RequestButton({
       if (!response.ok || !result.state) throw new Error(result.error || t("failed"));
       setDialogOpen(false);
       if (source === "strm") {
-        setLocalState(result.state);
-        setSubmitted(true);
-        setWaitingForJellyfin(true);
+        onStrmRequested?.();
         toast.success(t("strmCreated", { count: result.files ?? 0 }));
         if (result.jellyfinRefresh === "requested") toast.info(t("jellyfinRefreshRequested"));
         if (result.jellyfinRefresh === "failed") toast.warning(t("jellyfinRefreshFailed"));
         setSource(arrAvailable ? "arr" : "strm");
-        router.refresh();
         return;
       }
       setLocalState(result.state);
@@ -162,12 +244,11 @@ export function RequestButton({
       toast.success(t(result.state));
       router.refresh();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("failed"));
+      toast.error(!movieStrmRequest && error instanceof Error ? error.message : t("failed"));
     } finally {
       setPending(false);
     }
   }
-  const importPending = waitingForJellyfin || strmImportPending;
   const canRequestStrm = strmAvailable && !strmAlreadyAvailable && !importPending;
   const arrRequestable = arrAvailable && state === "idle";
   // A pending request must remain non-actionable; STRM availability should not
@@ -181,7 +262,9 @@ export function RequestButton({
   const needsDialog = canRequestStrm || strmAlreadyAvailable || (allowOptions && arrRequestable);
   const waiting = pending || importPending;
   const disabled = waiting || complete || (!strmAvailable && optionsUnavailable);
-  const label = t(pending ? "requesting" : importPending ? "pending" : state);
+  const label = t(
+    pending ? "requesting" : importPending ? "pending" : downloadCopy && state === "idle" ? "downloadCopy" : state,
+  );
   const tooltipLabel = state === "idle" && !waiting ? (tooltip ?? label) : label;
   const button = (
     <AriaButton

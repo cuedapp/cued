@@ -18,6 +18,7 @@ import {
   acquisitionService,
   followService,
   jellyfinIntegrationService,
+  m3uEditorIntegrationService,
   mediaRatingService,
   radarrIntegrationService,
   recommendationService,
@@ -29,7 +30,8 @@ import { tmdbImageUrl } from "@/server/integrations/tmdb/client";
 import { MediaPoster } from "@/components/media-poster";
 import { BackButton } from "@/components/back-button";
 import { RatingForm } from "../../../history/rating-form";
-import { RequestButton } from "@/components/request-button";
+import { MovieStrmManagementButton } from "@/components/movie-strm-management-button";
+import { RequestButton, StrmImportPoller } from "@/components/request-button";
 import { FollowButton } from "@/components/follow-button";
 import { MediaCapabilityBadges } from "@/components/media-capability-badges";
 import { MediaRatings } from "@/components/media-ratings";
@@ -78,6 +80,7 @@ export default async function TitlePage({ params }: { params: Promise<{ type: st
     jellyfinItemId,
     follows,
     collectionDetails,
+    movieStrmManagement,
   ] = await Promise.all([
     tasteService.getHistory(user.id),
     recommendationService.getForTitle(user.id, type, id),
@@ -101,7 +104,13 @@ export default async function TitlePage({ params }: { params: Promise<{ type: st
     tmdbMetadataService.getAccessibleJellyfinItemId(user.id, type, id).catch(() => undefined),
     followService.list(user.id),
     collectionDetailsPromise,
+    user.role === "admin" && type === "movie"
+      ? m3uEditorIntegrationService.getMovieStrmManagement(user.id, id, locale).catch(() => undefined)
+      : undefined,
   ]);
+  const hasMovieStrmManagement = Boolean(movieStrmManagement && movieStrmManagement.status !== "unavailable");
+  const showRequestButton =
+    acquisition.configured || (!hasMovieStrmManagement && (title.m3uAvailable || title.strmPending));
   const acquisitionOptions = acquisition.configured
     ? await providerService.getOptions().catch(() => ({ rootFolders: [], qualityProfiles: [], tags: [] }))
     : { rootFolders: [], qualityProfiles: [], tags: [] };
@@ -243,12 +252,15 @@ export default async function TitlePage({ params }: { params: Promise<{ type: st
               />
             </div>
             {title.strmPending && (
-              <p
-                className="mt-3 max-w-xl rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm leading-6 text-foreground"
-                role="status"
-              >
-                {t("strmPendingDetail")}
-              </p>
+              <>
+                {!showRequestButton && <StrmImportPoller type={type} tmdbId={id} />}
+                <p
+                  className="mt-3 max-w-xl rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm leading-6 text-foreground"
+                  role="status"
+                >
+                  {t("strmPendingDetail")}
+                </p>
+              </>
             )}
             <div className="mt-5 flex flex-wrap gap-2">
               {jellyfinHref && (
@@ -261,15 +273,22 @@ export default async function TitlePage({ params }: { params: Promise<{ type: st
                 </Button>
               )}
               <FollowButton targetType={type} tmdbId={id} initialFollowing={isFollowing} />
-              {(acquisition.configured || title.m3uAvailable) && (
+              {showRequestButton && (
                 <RequestButton
                   type={type}
                   tmdbId={id}
                   allowOptions={allowRequestOptions}
                   arrAvailable={acquisition.configured}
-                  strmAvailable={title.m3uAvailable && !title.available && !title.strmAvailable && !title.strmPending}
+                  strmAvailable={
+                    !hasMovieStrmManagement &&
+                    title.m3uAvailable &&
+                    !title.available &&
+                    !title.strmAvailable &&
+                    !title.strmPending
+                  }
                   strmAlreadyAvailable={title.strmAvailable}
                   strmImportPending={title.strmPending}
+                  strmManageable={hasMovieStrmManagement}
                   options={{
                     rootFolders: acquisitionOptions.rootFolders,
                     profiles: acquisitionOptions.qualityProfiles,
@@ -285,6 +304,7 @@ export default async function TitlePage({ params }: { params: Promise<{ type: st
                   }
                 />
               )}
+              {hasMovieStrmManagement && <MovieStrmManagementButton tmdbId={id} />}
             </div>
             <div className="mt-5 flex flex-wrap gap-2">
               {title.genres.map((genre) => (
@@ -516,7 +536,8 @@ export default async function TitlePage({ params }: { params: Promise<{ type: st
               nextLabel={t("nextRelated")}
             >
               {relatedTitles.map((item) => {
-                const hasRequest = acquisition.configured || item.m3uAvailable;
+                const hasRequest =
+                  acquisition.configured || item.m3uAvailable || item.strmManageable || item.strmPending;
                 return (
                   <div key={`${item.type}:${item.id}`} className="basis-40 min-w-40 shrink-0 snap-start lg:basis-44">
                     <RecommendationCard
@@ -585,6 +606,7 @@ export default async function TitlePage({ params }: { params: Promise<{ type: st
                                     item.m3uAvailable && !item.available && !item.strmAvailable && !item.strmPending,
                                   strmAlreadyAvailable: item.strmAvailable,
                                   strmImportPending: item.strmPending,
+                                  strmManageable: item.strmManageable,
                                   initialState: item.available
                                     ? "available"
                                     : (relatedRequestStates[`${item.type}:${item.id}`] ?? "idle"),

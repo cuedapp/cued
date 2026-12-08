@@ -5,7 +5,7 @@ import { LoaderCircle } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { FilterPanel } from "@/components/filter-panel";
 import { FilterSelect } from "@/components/filter-select";
-import { DiscoveryCard } from "@/components/discovery-card";
+import { DiscoveryCard, type DiscoveryCardItem } from "@/components/discovery-card";
 import { MediaGrid } from "@/components/media-grid";
 import type { RequestOptions } from "@/components/request-button";
 import { ShowMoreButton } from "@/components/show-more-button";
@@ -25,24 +25,10 @@ type ExploreFilters = {
   sort: SortOrder;
   languages: string[];
 };
-type ExploreItem = {
-  id: number;
-  type: "movie" | "series";
-  title: string;
-  overview: string;
-  date?: string;
-  upcomingDate?: string;
+type ExploreItem = DiscoveryCardItem & {
   imagePath?: string;
-  rating: number;
   popularity: number;
-  contentRatingAge: number | null;
   restricted: boolean;
-  available: boolean;
-  watched: boolean;
-  partiallyWatched: boolean;
-  strmAvailable: boolean;
-  strmPending: boolean;
-  m3uAvailable: boolean;
   genres: Array<{ id: number; name: string }>;
   dailyShow: boolean;
 };

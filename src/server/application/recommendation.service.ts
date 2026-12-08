@@ -369,10 +369,9 @@ export class RecommendationService {
     const titles: Array<{ id: number; type: "movie" | "series" }> = items.flatMap((item) =>
       item.mediaType === "movie" || item.mediaType === "series" ? [{ id: item.tmdbId, type: item.mediaType }] : [],
     );
-    const [libraryAvailability, m3uAvailable, strmPending, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.metadataService.getLibraryAvailability(userId, titles),
-      this.metadataService.getM3uAvailability(userId, titles),
-      this.metadataService.getPendingStrmTitles(titles),
+      this.metadataService.getStrmAvailability(userId, titles),
       this.metadataService.getContentGuidance(userId, titles, locale),
     ]);
     return items
@@ -380,13 +379,9 @@ export class RecommendationService {
       .map((item) => ({
         ...item,
         contentRatingAge: guidance.get(`${item.mediaType}:${item.tmdbId}`)?.contentRatingAge ?? null,
-        available: libraryAvailability.available.has(`${item.mediaType}:${item.tmdbId}`),
+        ...strmAvailability(`${item.mediaType}:${item.tmdbId}`, libraryAvailability),
         watched: libraryAvailability.watched.has(`${item.mediaType}:${item.tmdbId}`),
         partiallyWatched: libraryAvailability.partiallyWatched?.has(`${item.mediaType}:${item.tmdbId}`) ?? false,
-        strmAvailable: libraryAvailability.strmAvailable.has(`${item.mediaType}:${item.tmdbId}`),
-        strmPending:
-          m3uAvailable.has(`${item.mediaType}:${item.tmdbId}`) && strmPending.has(`${item.mediaType}:${item.tmdbId}`),
-        m3uAvailable: m3uAvailable.has(`${item.mediaType}:${item.tmdbId}`),
       }));
   }
 }

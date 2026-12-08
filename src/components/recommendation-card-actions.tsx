@@ -21,6 +21,7 @@ export type RecommendationRequestAction = {
   strmAvailable: boolean;
   strmAlreadyAvailable: boolean;
   strmImportPending: boolean;
+  strmManageable: boolean;
   initialState: "idle" | "pending" | "existing" | "available";
 };
 

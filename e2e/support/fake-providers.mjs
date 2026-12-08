@@ -143,7 +143,19 @@ const server = createServer(async (request, response) => {
       credits: { cast: [], crew: [] },
       videos: { results: [] },
       external_ids: { imdb_id: null },
-      release_dates: { results: [] },
+      release_dates: {
+        results:
+          id === 424249
+            ? [
+                ["US", "R"],
+                ["SE", "11"],
+                ["NL", "12"],
+              ].map(([iso_3166_1, certification]) => ({
+                iso_3166_1,
+                release_dates: [{ certification, type: 3 }],
+              }))
+            : [],
+      },
     });
   }
   if (/^\/tmdb\/3\/tv\/\d+$/.test(url.pathname)) {

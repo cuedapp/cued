@@ -106,7 +106,8 @@ export async function DashboardSeasonal({ user }: { user: DashboardUser }) {
         {items.map((item) => {
           const key = `${item.type}:${item.id}`;
           const arrAvailable = cardOptions.requestable[item.type];
-          const hasRequest = arrAvailable || (cardOptions.strmEnabled && item.m3uAvailable);
+          const hasRequest =
+            arrAvailable || (cardOptions.strmEnabled && item.m3uAvailable) || item.strmManageable || item.strmPending;
           return (
             <div key={key} className="basis-40 min-w-40 shrink-0 snap-start lg:basis-44">
               <RecommendationCard
@@ -121,7 +122,7 @@ export async function DashboardSeasonal({ user }: { user: DashboardUser }) {
                   watched: item.watched,
                   partiallyWatched: item.partiallyWatched,
                   strmAvailable: cardOptions.strmEnabled && item.strmAvailable,
-                  strmPending: cardOptions.strmEnabled && item.strmPending,
+                  strmPending: item.strmPending,
                   m3uAvailable: cardOptions.strmEnabled && item.m3uAvailable,
                   aiExplanation: null,
                   contentRatingAge: item.contentRatingAge,
@@ -172,8 +173,10 @@ export async function DashboardSeasonal({ user }: { user: DashboardUser }) {
                               !item.available &&
                               !item.strmAvailable &&
                               !item.strmPending,
-                            strmAlreadyAvailable: cardOptions.strmEnabled && item.strmAvailable,
-                            strmImportPending: cardOptions.strmEnabled && item.strmPending,
+                            strmAlreadyAvailable:
+                              (cardOptions.strmEnabled || item.strmManageable) && item.strmAvailable,
+                            strmImportPending: item.strmPending,
+                            strmManageable: item.strmManageable,
                             initialState: item.available ? "available" : (cardStates.requestStates[key] ?? "idle"),
                           }
                         : undefined
@@ -566,7 +569,7 @@ async function RecommendationSection({
           const liked = item.sourceTitles.filter((source) => source.reason === "liked");
           const watched = item.sourceTitles.filter((source) => source.reason === "watched");
           const requestable = requestContext.requestable[item.mediaType as "movie" | "series"];
-          const hasRequest = requestable || item.m3uAvailable;
+          const hasRequest = requestable || item.m3uAvailable || item.strmManageable || item.strmPending;
           return (
             <div key={item.id} className="basis-40 min-w-40 shrink-0 snap-start lg:basis-44">
               <RecommendationGridCard
@@ -602,8 +605,11 @@ async function RecommendationSection({
                         strmAvailable: item.m3uAvailable && !item.available && !item.strmAvailable && !item.strmPending,
                         strmAlreadyAvailable: item.strmAvailable,
                         strmImportPending: item.strmPending,
+                        strmManageable: item.strmManageable,
                         initialState: item.available
-                          ? "existing"
+                          ? item.strmManageable
+                            ? "available"
+                            : "existing"
                           : (requestContext.states[`${item.mediaType}:${item.tmdbId}`] ?? "idle"),
                       }
                     : undefined

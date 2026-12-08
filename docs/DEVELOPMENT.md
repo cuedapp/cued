@@ -63,8 +63,10 @@ pnpm test:e2e
 
 The suite starts local fake Jellyfin, TMDB, and M3U Editor endpoints, so it does
 not contact real providers. It signs in through Cued's form and verifies
-followed-title persistence, managed STRM source choices, and source selection
-in the title request dialog. The runner refuses database names other than
+followed-title persistence, managed STRM source choices, source selection in the
+title request dialog, and administrator movie STRM management. The movie test
+uses an isolated temporary directory under the application's STRM root. The
+runner refuses database names other than
 `cued_e2e`; never point `CUED_E2E_DATABASE_URL` at a development or production
 database.
 

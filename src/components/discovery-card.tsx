@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { CalendarDays, Star } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { MediaCard } from "./media-card";
@@ -9,8 +10,9 @@ import { WatchedBadge } from "./watched-badge";
 import { FollowButton } from "./follow-button";
 import { RequestButton, type RequestOptions } from "./request-button";
 import { formatDisplayDate, parseDateOnly } from "@/lib/date-time";
+import type { StrmCardAvailability } from "@/server/application/tmdb-metadata.service";
 
-export interface DiscoveryCardItem {
+export interface DiscoveryCardItem extends StrmCardAvailability {
   id: number;
   type: "movie" | "series";
   title: string;
@@ -20,12 +22,8 @@ export interface DiscoveryCardItem {
   rating: number;
   contentRatingAge: number | null;
   restricted?: boolean;
-  available: boolean;
   watched: boolean;
   partiallyWatched: boolean;
-  strmAvailable: boolean;
-  strmPending: boolean;
-  m3uAvailable: boolean;
 }
 
 export interface DiscoveryCardOptions {
@@ -41,7 +39,7 @@ export interface DiscoveryCardStates {
 }
 
 export function DiscoveryCard({
-  item,
+  item: initialItem,
   posterPath,
   locale,
   dateFormat,
@@ -63,7 +61,14 @@ export function DiscoveryCard({
 }) {
   const t = useTranslations("Explore");
   const seasonalT = useTranslations("Seasonal");
-  const canRequest = options.requestable[item.type] || (options.strmEnabled && item.m3uAvailable);
+  const [refreshed, setRefreshed] = useState<{ initial: DiscoveryCardItem; availability: StrmCardAvailability }>();
+  const item = refreshed?.initial === initialItem ? { ...initialItem, ...refreshed.availability } : initialItem;
+  const showStrmStatus = options.strmEnabled || item.strmManageable;
+  const canRequest =
+    options.requestable[item.type] ||
+    (options.strmEnabled && item.m3uAvailable) ||
+    item.strmManageable ||
+    item.strmPending;
   const upcomingDate =
     upcoming && item.upcomingDate ? formatDisplayDate(parseDateOnly(item.upcomingDate), dateFormat, locale) : undefined;
   return (
@@ -88,7 +93,7 @@ export function DiscoveryCard({
           <MediaCapabilityBadges
             available={item.available}
             strmAvailable={options.strmEnabled && item.strmAvailable}
-            strmPending={options.strmEnabled && item.strmPending}
+            strmPending={item.strmPending}
             strmRequestable={options.strmEnabled && item.m3uAvailable}
             availableLabel={t("available")}
             strmAvailableLabel={t("strmAvailable")}
@@ -131,8 +136,10 @@ export function DiscoveryCard({
                   !item.strmAvailable &&
                   !item.strmPending
                 }
-                strmAlreadyAvailable={options.strmEnabled && item.strmAvailable}
-                strmImportPending={options.strmEnabled && item.strmPending}
+                strmAlreadyAvailable={showStrmStatus && item.strmAvailable}
+                strmImportPending={item.strmPending}
+                strmManageable={item.strmManageable}
+                onStrmAvailabilityChange={(availability) => setRefreshed({ initial: initialItem, availability })}
                 options={options.requestOptions[item.type]}
                 initialState={item.available ? "available" : requestState}
               />

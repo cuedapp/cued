@@ -184,7 +184,7 @@ export default async function PersonPage({
               const overview = credit.type === "movie" ? radarr : sonarr;
               const options = credit.type === "movie" ? radarrOptions : sonarrOptions;
               const request =
-                overview.configured || credit.m3uAvailable
+                overview.configured || credit.m3uAvailable || credit.strmManageable || credit.strmPending
                   ? {
                       type: credit.type,
                       tmdbId: credit.id,
@@ -194,6 +194,7 @@ export default async function PersonPage({
                         credit.m3uAvailable && !credit.available && !credit.strmAvailable && !credit.strmPending,
                       strmAlreadyAvailable: credit.strmAvailable,
                       strmImportPending: credit.strmPending,
+                      strmManageable: credit.strmManageable,
                       options: {
                         rootFolders: options.rootFolders,
                         profiles: options.qualityProfiles,

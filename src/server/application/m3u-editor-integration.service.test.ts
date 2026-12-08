@@ -1,13 +1,24 @@
-import { mkdtemp, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { M3uEditorRepository, type M3uEditorConfiguration } from "@/server/db/repositories/m3u-editor.repository";
 import type { ManagedStrmSeries } from "@/server/db/schema";
-import type { M3uEditorEpisode } from "@/server/integrations/m3u-editor/provider";
+import type { M3uEditorEpisode, M3uEditorProvider } from "@/server/integrations/m3u-editor/provider";
+import { movieStreamIdentity } from "@/server/integrations/m3u-editor/stream-url";
+import { SecretEncryption } from "@/server/security/encryption";
 import { M3uEditorIntegrationService, pendingEpisodes, planEpisodes } from "./m3u-editor-integration.service";
 import { StrmFileService } from "./strm-file.service";
 
 vi.mock("server-only", () => ({}));
+const database = vi.hoisted(() => ({ findFirst: vi.fn(), selectDistinct: vi.fn(), transaction: vi.fn() }));
+vi.mock("@/server/db/client", () => ({
+  db: {
+    query: { integrations: { findFirst: database.findFirst } },
+    selectDistinct: database.selectDistinct,
+    transaction: database.transaction,
+  },
+}));
 
 const playlistUuid = "a1630f5e-2700-402e-ab1e-50e24f84bab3";
 const episode = (seasonNumber: number, episodeNumber: number, externalId: string): M3uEditorEpisode => ({
@@ -73,6 +84,8 @@ async function fixture(mode: "manual" | "automatic", initial?: ManagedStrmSeries
     provider as never,
     files,
     refreshJellyfin,
+    async () => true,
+    async () => "Original movie title",
   );
   return {
     root,
@@ -97,6 +110,204 @@ async function fixture(mode: "manual" | "automatic", initial?: ManagedStrmSeries
   };
 }
 
+function settingsFixture({
+  encryptedPassword,
+  files,
+  managedMovies = [],
+}: {
+  encryptedPassword?: string;
+  files?: StrmFileService;
+  managedMovies?: Array<{ relativePath: string; streamFingerprint: string; busy: boolean }>;
+} = {}) {
+  const encryption = new SecretEncryption(Buffer.alloc(32, 1).toString("base64"));
+  const encryptedApiKey = encryptedPassword ?? encryption.encrypt("password");
+  const encryptedApiToken = encryption.encrypt("token");
+  const baseUrl = "https://tv.example";
+  const configuration: M3uEditorConfiguration = {
+    username: "user",
+    playbackUsername: "playback",
+    playlistUuid,
+    playlists: [{ uuid: playlistUuid, name: "Library" }],
+    movieLibraryIds: [],
+    seriesLibraryIds: [],
+    movieDirectory: "movies",
+    seriesDirectory: "series",
+    refreshPlaylist: false,
+    refreshJellyfin: false,
+    syncIntervalMinutes: 0,
+    strmSeriesUpdateMode: "manual",
+  };
+  let integration = { id: "integration-1", baseUrl, encryptedApiKey, encryptedApiToken, configuration };
+  const availableSeries = { tmdbId: 42, externalId: "501", title: "The Show", groupName: "Group A" };
+  let seriesSources = [availableSeries];
+  let pendingIntegration = integration;
+  let pendingSeriesSources = seriesSources;
+  const transaction = {
+    select: (selection?: unknown) => ({
+      from: () =>
+        selection
+          ? { leftJoin: () => ({ where: async () => managedMovies }) }
+          : { where: () => ({ for: async () => [integration] }) },
+    }),
+    insert: () => ({
+      values: () => ({
+        onConflictDoUpdate: ({ set }: { set: Partial<typeof integration> }) => ({
+          returning: async () => {
+            pendingIntegration = { ...integration, ...set };
+            return [pendingIntegration];
+          },
+        }),
+      }),
+    }),
+    delete: () => ({
+      where: async () => {
+        pendingSeriesSources = [];
+      },
+    }),
+  };
+  database.findFirst.mockImplementation(async () => integration);
+  database.selectDistinct.mockImplementation(() => ({
+    from: () => ({ innerJoin: () => ({ where: () => ({ orderBy: async () => seriesSources }) }) }),
+  }));
+  database.transaction.mockImplementation(async (work: (tx: typeof transaction) => Promise<unknown>) => {
+    pendingIntegration = integration;
+    pendingSeriesSources = seriesSources;
+    const result = await work(transaction);
+    integration = pendingIntegration;
+    seriesSources = pendingSeriesSources;
+    return result;
+  });
+  const repository = new M3uEditorRepository();
+  const strmFiles = files ?? new StrmFileService("/unused");
+  if (!files) vi.spyOn(strmFiles, "rewritePlaybackUsername").mockResolvedValue(0);
+  const provider = {
+    authenticate: vi.fn<M3uEditorProvider["authenticate"]>().mockResolvedValue(undefined),
+    getPlaylists: vi.fn<M3uEditorProvider["getPlaylists"]>().mockResolvedValue(configuration.playlists),
+    getTitles: vi.fn<M3uEditorProvider["getTitles"]>(),
+    getSeriesEpisodes: vi.fn<M3uEditorProvider["getSeriesEpisodes"]>(),
+    refreshPlaylist: vi.fn<M3uEditorProvider["refreshPlaylist"]>(),
+  };
+  const service = new M3uEditorIntegrationService(
+    repository,
+    encryption,
+    provider,
+    strmFiles,
+    async () => undefined,
+    async () => true,
+    async () => "Movie",
+  );
+  return {
+    availableSeries,
+    baseUrl,
+    encryptedApiKey,
+    encryptedApiToken,
+    encryption,
+    provider,
+    repository,
+    save: (settings: { password?: string; apiToken?: string; movieDirectory?: string; playbackUsername?: string }) =>
+      service.configure({ ...configuration, ...settings, baseUrl, refreshJellyfin: true }),
+  };
+}
+
+describe("M3U Editor settings saves", () => {
+  it.each([
+    { label: "re-entered", credentials: { password: " password ", apiToken: " token " } },
+    { label: "blank", credentials: { password: "", apiToken: " " } },
+    { label: "omitted", credentials: {} },
+  ])("keeps series availability and ciphertext with $label credentials", async ({ credentials }) => {
+    const f = settingsFixture();
+
+    const saved = await f.save(credentials);
+
+    expect(saved.encryptedApiKey).toBe(f.encryptedApiKey);
+    expect(saved.encryptedApiToken).toBe(f.encryptedApiToken);
+    expect(f.provider.authenticate).toHaveBeenCalledWith({
+      baseUrl: f.baseUrl,
+      username: "user",
+      password: "password",
+    });
+    expect(f.provider.getPlaylists).toHaveBeenCalledWith(f.baseUrl, "token");
+    await expect(f.repository.listSeriesSources()).resolves.toEqual([f.availableSeries]);
+  });
+
+  it("clears series availability only after a changed password is accepted and saved", async () => {
+    const f = settingsFixture();
+    f.provider.authenticate.mockRejectedValueOnce(new Error("Invalid password"));
+
+    await expect(f.save({ password: "replacement" })).rejects.toThrow("Invalid password");
+    await expect(f.repository.listSeriesSources()).resolves.toEqual([f.availableSeries]);
+
+    const saved = await f.save({ password: "replacement" });
+
+    expect(saved.encryptedApiKey).not.toBe(f.encryptedApiKey);
+    expect(saved.encryptedApiKey && f.encryption.decrypt(saved.encryptedApiKey)).toBe("replacement");
+    await expect(f.repository.listSeriesSources()).resolves.toEqual([]);
+  });
+
+  it("can replace an unreadable stored password without retaining its catalogue", async () => {
+    const f = settingsFixture({ encryptedPassword: "unreadable" });
+
+    const saved = await f.save({ password: "replacement" });
+
+    expect(saved.encryptedApiKey && f.encryption.decrypt(saved.encryptedApiKey)).toBe("replacement");
+    await expect(f.repository.listSeriesSources()).resolves.toEqual([]);
+  });
+
+  it("keeps the previous playback account visible to other readers until the rewrite finishes", async () => {
+    const files = new StrmFileService("/unused");
+    const f = settingsFixture({ files });
+    const seenDuringRewrite: unknown[] = [];
+    vi.spyOn(files, "rewritePlaybackUsername").mockImplementation(async () => {
+      seenDuringRewrite.push((await f.repository.getIntegration())?.configuration.playbackUsername);
+      return 0;
+    });
+
+    await f.save({ playbackUsername: "replacement" });
+
+    expect(seenDuringRewrite).toEqual(["playback"]);
+    await expect(f.repository.getIntegration()).resolves.toMatchObject({
+      configuration: { playbackUsername: "replacement" },
+    });
+  });
+
+  it("rewrites tracked movies from retired directories without changing interrupted or replaced pointers", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "cued-playback-"));
+    try {
+      const files = new StrmFileService(root);
+      const streamUrl = `https://tv.example/movie/playback/${playlistUuid}/101.mkv`;
+      const replacedUrl = `https://tv.example/movie/playback/${playlistUuid}/999.mkv`;
+      const tracked = "retired/Tracked/Tracked.strm";
+      const interrupted = "new-movies/Interrupted/Interrupted.strm";
+      const replaced = "new-movies/Replaced/Replaced.strm";
+      const streamFingerprint = movieStreamIdentity(streamUrl)!.fingerprint;
+      const f = settingsFixture({
+        files,
+        managedMovies: [
+          { relativePath: tracked, streamFingerprint, busy: false },
+          { relativePath: interrupted, streamFingerprint, busy: true },
+          { relativePath: replaced, streamFingerprint, busy: false },
+        ],
+      });
+      const staged = await files.movies.stage(interrupted, streamUrl);
+      await files.movies.publish(staged); // Simulate publication before the intent was finalized.
+      await files.reconcile([
+        { relativePath: tracked, streamUrl },
+        { relativePath: replaced, streamUrl: replacedUrl },
+      ]);
+
+      await f.save({ movieDirectory: "new-movies", playbackUsername: "replacement viewer" });
+
+      await expect(readFile(path.join(root, tracked), "utf8")).resolves.toBe(
+        `https://tv.example/movie/replacement%20viewer/${playlistUuid}/101.mkv\n`,
+      );
+      await expect(files.movies.publish(staged)).resolves.toMatchObject({ identity: staged.identity, streamUrl });
+      await expect(readFile(path.join(root, replaced), "utf8")).resolves.toBe(`${replacedUrl}\n`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("M3U Editor STRM series updates", () => {
   it("checks without writing, then adds new seasons and updates changed episode links automatically", async () => {
     const directory = "series/The Show [tmdbid-42]";
@@ -119,7 +330,7 @@ describe("M3U Editor STRM series updates", () => {
       updatedAt: new Date(),
     });
     const first = path.join(test.root, original[0]!.relativePath);
-    await test.files.write([
+    await test.files.reconcile([
       {
         relativePath: original[0]!.relativePath,
         streamUrl: `https://tv.example/series/playback/${playlistUuid}/101.mkv`,
@@ -220,12 +431,20 @@ describe("M3U Editor STRM series updates", () => {
     test.setSourceEpisodes("502", [episode(1, 1, "secondary-201"), episode(1, 2, "secondary-202")]);
 
     await expect(
-      test.service.createStrmRequest("user-1", "series", 42, primarySourceId, "The Show", primarySourceId),
+      test.service.createStrmRequest("user-1", "series", 42, primarySourceId, "The Show", primarySourceId, "en"),
     ).rejects.toThrow("different secondary source");
     await expect(readdir(path.join(test.root, "series"))).rejects.toThrow();
 
     expect(
-      await test.service.createStrmRequest("user-1", "series", 42, primarySourceId, "The Show", secondarySourceId),
+      await test.service.createStrmRequest(
+        "user-1",
+        "series",
+        42,
+        primarySourceId,
+        "The Show",
+        secondarySourceId,
+        "en",
+      ),
     ).toEqual({ files: 3, jellyfinRefresh: "requested" });
     expect(test.managed!.externalId).toBe("501");
     expect(test.managed!.secondaryExternalId).toBe("502");
@@ -241,7 +460,7 @@ describe("M3U Editor STRM series updates", () => {
   it("adopts a legacy folder, preserves episode paths, and refuses ambiguous or empty sources", async () => {
     const test = await fixture("manual");
     const oldPath = "series/Old Show [tmdbid-42]/Season 01/Old Show - S01E01 - Pilot.strm";
-    await test.files.write([{ relativePath: oldPath, streamUrl: "https://tv.example/series/old/old/100.mkv" }]);
+    await test.files.reconcile([{ relativePath: oldPath, streamUrl: "https://tv.example/series/old/old/100.mkv" }]);
     test.setEpisodes([episode(1, 1, "101"), episode(2, 1, "201")]);
     test.repository.listSeriesSources.mockResolvedValueOnce([
       { tmdbId: 42, externalId: "501", title: "Source A", groupName: "Group A" },
@@ -264,7 +483,7 @@ describe("M3U Editor STRM series updates", () => {
     const test = await fixture("automatic");
     const directory = "series/The Show [tmdbid-42]";
     const original = planEpisodes([episode(1, 1, "101")], directory, "The Show", []);
-    await test.files.write([{ relativePath: original[0]!.relativePath, streamUrl: "https://tv.example/old" }]);
+    await test.files.reconcile([{ relativePath: original[0]!.relativePath, streamUrl: "https://tv.example/old" }]);
     await test.repository.saveManagedSeries({
       integrationId: "integration-1",
       tmdbId: 42,
@@ -307,7 +526,7 @@ describe("M3U Editor STRM series updates", () => {
       lastSyncedAt: null,
       lastError: null,
     });
-    await test.files.write([
+    await test.files.reconcile([
       {
         relativePath: original[0]!.relativePath,
         streamUrl: `https://tv.example/series/playback/${playlistUuid}/101.mkv`,

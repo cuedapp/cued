@@ -23,6 +23,14 @@ const searchTtlMs = 15 * 60 * 1_000;
 const detailTtlMs = 24 * 60 * 60 * 1_000;
 const discoveryTtlMs = 6 * 60 * 60 * 1_000;
 
+export type StrmCardAvailability = {
+  available: boolean;
+  strmAvailable: boolean;
+  strmManageable: boolean;
+  strmPending: boolean;
+  m3uAvailable: boolean;
+};
+
 export interface SeasonalItem extends TmdbCandidate {
   contentRatingAge: number | null;
   genres: Array<{ id: number; name: string }>;
@@ -34,6 +42,7 @@ export interface SeasonalItem extends TmdbCandidate {
   strmAvailable: boolean;
   m3uAvailable: boolean;
   strmPending: boolean;
+  strmManageable: boolean;
 }
 
 export interface SeasonalResult {
@@ -69,10 +78,9 @@ export class TmdbMetadataService {
     };
     await this.repository.recordSearch(userId, normalizedQuery);
     const titles = result.results.flatMap((item) => (item.type === "person" ? [] : [{ id: item.id, type: item.type }]));
-    const [libraryAvailability, m3uTitles, pendingTitles, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.getLibraryAvailability(userId, titles),
-      this.getM3uAvailability(userId, titles),
-      this.getPendingStrmTitles(titles),
+      this.getStrmAvailability(userId, titles),
       this.getContentGuidance(userId, titles, locale),
     ]);
     return {
@@ -80,16 +88,14 @@ export class TmdbMetadataService {
       results: result.results.map((item) => ({
         ...item,
         ...(item.type !== "person" ? guidance.get(`${item.type}:${item.id}`) : {}),
-        available: item.type !== "person" && libraryAvailability.available.has(`${item.type}:${item.id}`),
+        ...strmAvailability(
+          `${item.type}:${item.id}`,
+          libraryAvailability,
+          guidance.get(`${item.type}:${item.id}`)?.restricted,
+        ),
         watched: item.type !== "person" && libraryAvailability.watched.has(`${item.type}:${item.id}`),
         partiallyWatched:
           item.type !== "person" && (libraryAvailability.partiallyWatched?.has(`${item.type}:${item.id}`) ?? false),
-        strmAvailable: item.type !== "person" && libraryAvailability.strmAvailable.has(`${item.type}:${item.id}`),
-        strmPending:
-          item.type !== "person" &&
-          m3uTitles.has(`${item.type}:${item.id}`) &&
-          pendingTitles.has(`${item.type}:${item.id}`),
-        m3uAvailable: item.type !== "person" && m3uTitles.has(`${item.type}:${item.id}`),
       })),
     };
   }
@@ -141,18 +147,24 @@ export class TmdbMetadataService {
     return result;
   }
 
-  async getTitle(userId: string, type: TmdbMediaType, id: number, locale: string) {
-    const title = await this.getTitleMetadata(type, id, locale);
-    const [libraryAvailability, m3uTitles, pendingTitles, libraryRating, maximumAge] = await Promise.all([
-      this.getLibraryAvailability(userId, [{ id, type }]),
-      this.getM3uAvailability(userId, [{ id, type }]),
-      this.getPendingStrmTitles([{ id, type }]),
+  async getRatedTitle(userId: string, type: TmdbMediaType, id: number, locale: string) {
+    const [title, libraryRating] = await Promise.all([
+      this.getTitleMetadata(type, id, locale),
       this.repository.getAccessibleContentRating(userId, type, id),
-      this.repository.getMaximumContentRatingAge(userId),
     ]);
-    const resolvedRating = lowestContentRating([
+    const rating = lowestContentRating([
       { label: libraryRating?.contentRating, age: libraryRating?.contentRatingAge },
       { label: title.contentRating, age: title.contentRatingAge },
+    ]);
+    return { title, rating };
+  }
+
+  async getTitle(userId: string, type: TmdbMediaType, id: number, locale: string) {
+    const [{ title, rating: resolvedRating }, libraryAvailability, strmAvailability, maximumAge] = await Promise.all([
+      this.getRatedTitle(userId, type, id, locale),
+      this.getLibraryAvailability(userId, [{ id, type }]),
+      this.getStrmAvailability(userId, [{ id, type }]),
+      this.repository.getMaximumContentRatingAge(userId),
     ]);
     const contentRating = resolvedRating?.label;
     const contentRatingAge = resolvedRating?.age;
@@ -162,22 +174,18 @@ export class TmdbMetadataService {
       ...title,
       ...(contentRating ? { contentRating } : {}),
       ...(contentRatingAge !== undefined && contentRatingAge !== null ? { contentRatingAge } : {}),
-      available: libraryAvailability.available.has(`${type}:${id}`),
+      ...strmAvailability(`${type}:${id}`, libraryAvailability),
       watched: libraryAvailability.watched.has(`${type}:${id}`),
       partiallyWatched: libraryAvailability.partiallyWatched?.has(`${type}:${id}`) ?? false,
-      strmAvailable: libraryAvailability.strmAvailable.has(`${type}:${id}`),
-      strmPending: m3uTitles.has(`${type}:${id}`) && pendingTitles.has(`${type}:${id}`),
-      m3uAvailable: m3uTitles.has(`${type}:${id}`),
     };
   }
 
   async getCollectionForUser(userId: string, id: number, locale: string) {
     const collection = await this.getCollectionMetadata(id, locale);
     const titles = collection.parts.map((item) => ({ id: item.id, type: item.type }));
-    const [libraryAvailability, m3uTitles, pendingTitles, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.getLibraryAvailability(userId, titles),
-      this.getM3uAvailability(userId, titles),
-      this.getPendingStrmTitles(titles),
+      this.getStrmAvailability(userId, titles),
       this.getContentGuidance(userId, titles, locale),
     ]);
     return {
@@ -191,12 +199,9 @@ export class TmdbMetadataService {
             {
               ...item,
               contentRatingAge: policy?.contentRatingAge,
-              available: libraryAvailability.available.has(key),
+              ...strmAvailability(key, libraryAvailability),
               watched: libraryAvailability.watched.has(key),
               partiallyWatched: libraryAvailability.partiallyWatched?.has(key) ?? false,
-              strmAvailable: libraryAvailability.strmAvailable.has(key),
-              strmPending: m3uTitles.has(key) && pendingTitles.has(key),
-              m3uAvailable: m3uTitles.has(key),
             },
           ];
         })
@@ -314,10 +319,9 @@ export class TmdbMetadataService {
     }
     const credits = combinePersonCredits(person.credits);
     const titles = credits.map((credit) => ({ id: credit.id, type: credit.type }));
-    const [libraryAvailability, m3uTitles, pendingTitles, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.getLibraryAvailability(userId, titles),
-      this.getM3uAvailability(userId, titles),
-      this.getPendingStrmTitles(titles),
+      this.getStrmAvailability(userId, titles),
       this.getContentGuidance(userId, titles, locale),
     ]);
     return {
@@ -330,12 +334,9 @@ export class TmdbMetadataService {
           {
             ...credit,
             contentRatingAge: policy?.contentRatingAge,
-            available: libraryAvailability.available.has(key),
+            ...strmAvailability(key, libraryAvailability),
             watched: libraryAvailability.watched.has(key),
             partiallyWatched: libraryAvailability.partiallyWatched?.has(key) ?? false,
-            strmAvailable: libraryAvailability.strmAvailable.has(key),
-            strmPending: m3uTitles.has(key) && pendingTitles.has(key),
-            m3uAvailable: m3uTitles.has(key),
           },
         ];
       }),
@@ -407,10 +408,9 @@ export class TmdbMetadataService {
     );
     const results = [...movies, ...series];
     const titles = results.map((item) => ({ id: item.id, type: item.type }));
-    const [libraryAvailability, m3uTitles, pendingTitles, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.getLibraryAvailability(userId, titles),
-      this.getM3uAvailability(userId, titles),
-      this.getPendingStrmTitles(titles),
+      this.getStrmAvailability(userId, titles),
       this.getContentGuidance(userId, titles, locale),
     ]);
     return {
@@ -426,12 +426,9 @@ export class TmdbMetadataService {
           restricted: policy?.restricted ?? false,
           imagePath: item.posterPath,
           genres: policy?.genres ?? [],
-          available: libraryAvailability.available.has(key),
+          ...strmAvailability(key, libraryAvailability, policy?.restricted),
           watched: libraryAvailability.watched.has(key),
           partiallyWatched: libraryAvailability.partiallyWatched?.has(key) ?? false,
-          strmAvailable: libraryAvailability.strmAvailable.has(key),
-          strmPending: m3uTitles.has(key) && pendingTitles.has(key),
-          m3uAvailable: m3uTitles.has(key),
         };
       }),
     };
@@ -471,10 +468,9 @@ export class TmdbMetadataService {
     );
     const results = pages.flatMap((result) => result.results);
     const titles = results.map((item) => ({ id: item.id, type: item.type }));
-    const [libraryAvailability, m3uTitles, pendingTitles, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.getLibraryAvailability(userId, titles),
-      this.getM3uAvailability(userId, titles),
-      this.getPendingStrmTitles(titles),
+      this.getStrmAvailability(userId, titles),
       this.getContentGuidance(userId, titles, locale),
     ]);
     return {
@@ -494,12 +490,9 @@ export class TmdbMetadataService {
             genres: policy?.genres ?? [],
             dailyShow: policy?.dailyShow ?? false,
             ...(scope === "upcoming" ? { upcomingDate } : {}),
-            available: libraryAvailability.available.has(key),
+            ...strmAvailability(key, libraryAvailability, policy?.restricted),
             watched: libraryAvailability.watched.has(key),
             partiallyWatched: libraryAvailability.partiallyWatched?.has(key) ?? false,
-            strmAvailable: libraryAvailability.strmAvailable.has(key),
-            strmPending: m3uTitles.has(key) && pendingTitles.has(key),
-            m3uAvailable: m3uTitles.has(key),
           },
         ];
       }),
@@ -568,10 +561,9 @@ export class TmdbMetadataService {
   async getRecommendationsForUser(userId: string, type: TmdbMediaType, id: number, locale: string, page = 1) {
     const result = await this.getRecommendations(type, id, locale, page);
     const titles = result.results.map((item) => ({ id: item.id, type: item.type }));
-    const [libraryAvailability, m3uTitles, pendingTitles, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.getLibraryAvailability(userId, titles),
-      this.getM3uAvailability(userId, titles),
-      this.getPendingStrmTitles(titles),
+      this.getStrmAvailability(userId, titles),
       this.getContentGuidance(userId, titles, locale),
     ]);
     return {
@@ -584,12 +576,9 @@ export class TmdbMetadataService {
           {
             ...item,
             contentRatingAge: policy?.contentRatingAge,
-            available: libraryAvailability.available.has(key),
+            ...strmAvailability(key, libraryAvailability),
             watched: libraryAvailability.watched.has(key),
             partiallyWatched: libraryAvailability.partiallyWatched?.has(key) ?? false,
-            strmAvailable: libraryAvailability.strmAvailable.has(key),
-            strmPending: m3uTitles.has(key) && pendingTitles.has(key),
-            m3uAvailable: m3uTitles.has(key),
           },
         ];
       }),
@@ -698,41 +687,34 @@ export class TmdbMetadataService {
     );
     sortSeasonalItems(candidates, filters.sort, scope);
     const titles = candidates.map((item) => ({ id: item.id, type: item.type }));
-    const [libraryAvailability, m3uTitles, pendingTitles, guidance] = await Promise.all([
+    const [libraryAvailability, strmAvailability, guidance] = await Promise.all([
       this.getLibraryAvailability(userId, titles),
-      this.getM3uAvailability(userId, titles),
-      this.getPendingStrmTitles(titles),
+      this.getStrmAvailability(userId, titles),
       this.getContentGuidance(userId, titles, locale),
     ]);
     const results = candidates.flatMap((item) => {
       const key = item.type + ":" + item.id;
       const policy = guidance.get(key);
       if (policy?.restricted) return [];
-      const available = libraryAvailability.available.has(key);
+      const availability = strmAvailability(key, libraryAvailability);
       const watched = libraryAvailability.watched.has(key);
       const partiallyWatched = libraryAvailability.partiallyWatched?.has(key) ?? false;
-      const strmAvailable = libraryAvailability.strmAvailable.has(key);
-      const m3uAvailable = m3uTitles.has(key);
-      const inLibrary = available || strmAvailable;
+      const inLibrary = availability.available || availability.strmAvailable;
       if (filters.library === "in" && !inLibrary) return [];
       if (filters.library === "out" && inLibrary) return [];
       if (filters.watch === "watched" && !watched) return [];
       if (filters.watch === "unwatched" && (watched || partiallyWatched)) return [];
-      if (!matchesRecommendationAvailability({ available, strmAvailable, m3uAvailable }, filters.availability))
-        return [];
+      if (!matchesRecommendationAvailability(availability, filters.availability)) return [];
       return [
         {
           ...item,
           contentRatingAge: policy?.contentRatingAge ?? null,
           genres: policy?.genres ?? [],
           ...(scope === "upcoming" ? { upcomingDate: item.date } : {}),
-          available,
+          ...availability,
           inLibrary,
           watched,
           partiallyWatched,
-          strmAvailable,
-          m3uAvailable,
-          strmPending: m3uAvailable && pendingTitles.has(key),
         },
       ];
     });
@@ -752,15 +734,33 @@ export class TmdbMetadataService {
     return cached.results;
   }
 
-  getM3uAvailability(userId: string, titles: Array<{ id: number; type: "movie" | "series" }>) {
+  async getStrmAvailability(userId: string, titles: Array<{ id: number; type: TmdbMediaType }>) {
+    const [strmTitles, pendingTitles] = await Promise.all([
+      this.m3uEditor?.getStrmTitles(userId, titles).catch(() => undefined),
+      this.m3uEditor?.getPendingTitles(titles).catch(() => undefined),
+    ]);
     return (
-      this.m3uEditor?.getAvailable(userId, titles).catch(() => new Set<string>()) ?? Promise.resolve(new Set<string>())
-    );
-  }
-  getPendingStrmTitles(titles: Array<{ id: number; type: "movie" | "series" }>) {
-    return (
-      this.m3uEditor?.getPendingTitles(titles).catch(() => new Set<string>()) ?? Promise.resolve(new Set<string>())
-    );
+      key: string,
+      library: { available: Set<string>; strmAvailable: Set<string> },
+      restricted = false,
+    ): StrmCardAvailability => {
+      const available = library.available.has(key);
+      const strmAvailable = library.strmAvailable.has(key);
+      const offered = strmTitles?.offers.has(key) ?? false;
+      const managed = strmTitles?.managed.has(key) ?? false;
+      const strmPending = (offered || managed) && (pendingTitles?.has(key) ?? false);
+      return {
+        available,
+        strmAvailable,
+        strmPending,
+        strmManageable:
+          !restricted &&
+          (strmTitles?.canManageMovies ?? false) &&
+          key.startsWith("movie:") &&
+          (managed || strmAvailable || strmPending),
+        m3uAvailable: offered && !managed,
+      };
+    };
   }
   async getLibraryAvailability(userId: string, titles: Array<{ id: number; type: "movie" | "series" }>) {
     const libraries = (await this.m3uEditor

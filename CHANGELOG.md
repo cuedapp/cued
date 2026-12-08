@@ -4,6 +4,10 @@ All notable Cued releases are documented here. GitHub Release descriptions shoul
 
 ## Unreleased
 
+### Added
+
+- Administrators can change a movie's M3U Editor source or remove its STRM file from the movie detail or card. Existing pointers can be adopted when Cued can verify a unique match.
+
 ## [0.9.0] — Administrator notifications and security updates
 
 ### Added

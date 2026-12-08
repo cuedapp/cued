@@ -56,15 +56,13 @@ export default async function FollowingPage() {
         { rootFolders: [], qualityProfiles: [], tags: [] },
         { rootFolders: [], qualityProfiles: [], tags: [] },
       ];
-  const [libraryAvailability, m3uAvailable, pendingStrmTitles, m3uEditor, accessibleStrmLibraries, guidance] =
-    await Promise.all([
-      tmdbMetadataService.getLibraryAvailability(user.id, titleTargets),
-      tmdbMetadataService.getM3uAvailability(user.id, titleTargets),
-      tmdbMetadataService.getPendingStrmTitles(titleTargets),
-      m3uEditorIntegrationService.getOverview(),
-      m3uEditorIntegrationService.getAccessibleMappedLibraries(user.id),
-      tmdbMetadataService.getContentGuidance(user.id, titleTargets, locale),
-    ]);
+  const [libraryAvailability, strmAvailability, m3uEditor, accessibleStrmLibraries, guidance] = await Promise.all([
+    tmdbMetadataService.getLibraryAvailability(user.id, titleTargets),
+    tmdbMetadataService.getStrmAvailability(user.id, titleTargets),
+    m3uEditorIntegrationService.getOverview(),
+    m3uEditorIntegrationService.getAccessibleMappedLibraries(user.id),
+    tmdbMetadataService.getContentGuidance(user.id, titleTargets, locale),
+  ]);
   const strmEnabled =
     m3uEditor.configured &&
     m3uEditor.status === "healthy" &&
@@ -236,10 +234,15 @@ export default async function FollowingPage() {
                 const key = `${type}:${follow.tmdbId}`;
                 const overview = type === "movie" ? radarr : sonarr;
                 const options = type === "movie" ? radarrOptions : sonarrOptions;
-                const available = libraryAvailability.available.has(key);
-                const strmAvailable = strmEnabled && libraryAvailability.strmAvailable.has(key);
-                const strmPending = strmEnabled && m3uAvailable.has(key) && pendingStrmTitles.has(key);
-                const strmRequestable = strmEnabled && m3uAvailable.has(key);
+                const {
+                  available,
+                  strmAvailable: hasStrm,
+                  strmPending,
+                  strmManageable,
+                  m3uAvailable,
+                } = strmAvailability(key, libraryAvailability);
+                const strmAvailable = strmEnabled && hasStrm;
+                const strmRequestable = strmEnabled && m3uAvailable;
                 const state =
                   follow.requestState === "available"
                     ? "available"
@@ -249,7 +252,7 @@ export default async function FollowingPage() {
                         ? "existing"
                         : "idle";
                 const canRequest = overview.configured;
-                const hasRequest = canRequest || strmRequestable;
+                const hasRequest = canRequest || strmRequestable || strmManageable || strmPending;
                 return (
                   <MediaCard
                     key={follow.id}
@@ -285,8 +288,9 @@ export default async function FollowingPage() {
                               allowOptions={allowOptions}
                               arrAvailable={canRequest}
                               strmAvailable={strmRequestable && !available && !strmAvailable && !strmPending}
-                              strmAlreadyAvailable={strmAvailable}
+                              strmAlreadyAvailable={strmAvailable || (strmManageable && hasStrm)}
                               strmImportPending={strmPending}
+                              strmManageable={strmManageable}
                               options={{
                                 rootFolders: options.rootFolders,
                                 profiles: options.qualityProfiles,

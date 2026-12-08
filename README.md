@@ -281,6 +281,14 @@ services:
 
 Then create Jellyfin movie and series libraries pointing to `/media/cued-strm/movies` and `/media/cued-strm/series`. Their names are unrestricted. In Cued, select those exact libraries under **Settings → Integrations → M3U Editor**; the mappings control both user access and which Jellyfin items Cued identifies as STRM media. M3U Editor requires the exported Xtream credentials, an API token, and the M3U Editor playback username (often `admin`): Cued uses the token to load and select a playlist, then writes password-free playback URLs containing that username and playlist UUID. Treat the UUID and generated STRM files as secrets.
 
+#### STRM movie operations
+
+Administrators can open **Manage STRM** on a movie detail page or from its card's download button. **Change source** updates the existing pointer in place. **Remove STRM** deletes only the `.strm` pointer, not a Radarr download. Both changes apply to the shared Jellyfin copy; the library may need a scan to reflect them. Movies requested before this feature can be adopted if Cued can verify a single matching M3U Editor pointer.
+
+Changing the configured movie directory affects new pointers. A tracked movie stays at its original path and remains manageable there. If another administrator changes the pointer while your dialog is open, review the current source before confirming again.
+
+If a write is interrupted, open **Manage STRM** and select **Finish interrupted STRM write**. Cued checks that the file still matches the recorded operation before it finishes; it will not overwrite a replacement file.
+
 #### STRM series operations
 
 A database backup does not replace a backup of the mounted STRM files. Keep the shared volume private to Cued and Jellyfin.

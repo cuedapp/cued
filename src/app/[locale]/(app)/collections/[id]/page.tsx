@@ -123,7 +123,7 @@ export default async function CollectionPage({ params }: { params: Promise<{ id:
         <MediaGrid density="compact">
           {collection.parts.map((item) => {
             const key = `${item.type}:${item.id}`;
-            const hasRequest = acquisition.configured || item.m3uAvailable;
+            const hasRequest = acquisition.configured || item.m3uAvailable || item.strmManageable || item.strmPending;
             return (
               <RecommendationCard
                 key={key}
@@ -188,6 +188,7 @@ export default async function CollectionPage({ params }: { params: Promise<{ id:
                               item.m3uAvailable && !item.available && !item.strmAvailable && !item.strmPending,
                             strmAlreadyAvailable: item.strmAvailable,
                             strmImportPending: item.strmPending,
+                            strmManageable: item.strmManageable,
                             initialState: item.available ? "available" : (requestStates[key] ?? "idle"),
                           }
                         : undefined

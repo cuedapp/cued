@@ -12,9 +12,10 @@ import { MediaGrid } from "@/components/media-grid";
 import { RequestButton, type RequestOptions } from "@/components/request-button";
 import { ShowMoreButton } from "@/components/show-more-button";
 import { EmptyState } from "@/components/empty-state";
+import type { StrmCardAvailability } from "@/server/application/tmdb-metadata.service";
 import { SearchFilters, type SearchFilterValues } from "./search-filters";
 
-type SearchItem = {
+type SearchItem = StrmCardAvailability & {
   id: number;
   type: "movie" | "series" | "person";
   title: string;
@@ -24,12 +25,8 @@ type SearchItem = {
   rating?: number;
   genreIds?: number[];
   department?: string;
-  available: boolean;
   watched: boolean;
   partiallyWatched: boolean;
-  strmAvailable: boolean;
-  strmPending: boolean;
-  m3uAvailable: boolean;
   contentRatingAge?: number | null;
   restricted?: boolean;
 };
@@ -200,7 +197,9 @@ export function SearchResults({
         {filtered.map((item) => {
           const href = item.type === "person" ? `/people/${item.id}` : `/title/${item.type}/${item.id}`;
           const canRequest = item.type !== "person" && requestable[item.type];
-          const hasRequest = item.type !== "person" && (canRequest || (strmEnabled && item.m3uAvailable));
+          const hasRequest =
+            item.type !== "person" &&
+            (canRequest || (strmEnabled && item.m3uAvailable) || item.strmManageable || item.strmPending);
           return (
             <MediaCard
               key={`${item.type}-${item.id}`}
@@ -226,7 +225,7 @@ export function SearchResults({
                     <MediaCapabilityBadges
                       available={item.available}
                       strmAvailable={strmEnabled && item.strmAvailable}
-                      strmPending={strmEnabled && item.strmPending}
+                      strmPending={item.strmPending}
                       strmRequestable={strmEnabled && item.m3uAvailable}
                       availableLabel={t("available")}
                       strmAvailableLabel={t("strmAvailable")}
@@ -269,8 +268,18 @@ export function SearchResults({
                           !item.strmAvailable &&
                           !item.strmPending
                         }
-                        strmAlreadyAvailable={strmEnabled && item.strmAvailable}
-                        strmImportPending={strmEnabled && item.strmPending}
+                        strmAlreadyAvailable={(strmEnabled || item.strmManageable) && item.strmAvailable}
+                        strmImportPending={item.strmPending}
+                        strmManageable={item.strmManageable}
+                        onStrmAvailabilityChange={(availability) =>
+                          setVisibleItems((current) =>
+                            current.map((candidate) =>
+                              candidate.id === item.id && candidate.type === item.type
+                                ? { ...candidate, ...availability }
+                                : candidate,
+                            ),
+                          )
+                        }
                         options={requestOptions[item.type]}
                         initialState={
                           item.available ? "available" : (visibleRequestStates[`${item.type}:${item.id}`] ?? "idle")

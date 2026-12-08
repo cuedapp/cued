@@ -4,9 +4,19 @@ All notable Cued releases are documented here. GitHub Release descriptions shoul
 
 ## Unreleased
 
+## [0.10.0] — Movie STRM management
+
 ### Added
 
-- Administrators can change a movie's M3U Editor source or remove its STRM file from the movie detail or card. Existing pointers can be adopted when Cued can verify a unique match.
+- Administrators can change a movie's M3U Editor source in place or remove its STRM pointer from the movie detail page or card without affecting a Radarr download. Existing pointers can be adopted when Cued verifies a unique match.
+
+### Changed
+
+- Updated production dependencies, including Next.js 16.5 and the PostgreSQL client 4.2, plus development tools and GitHub workflow dependencies.
+
+### Upgrade notes
+
+- Migrations `0056`–`0058` add the managed movie registry and recovery records. They run automatically at startup. Back up PostgreSQL, `CUED_ENCRYPTION_KEY`, and the shared STRM volume before upgrading. Existing pointers are not rewritten or adopted by the migrations.
 
 ## [0.9.0] — Administrator notifications and security updates
 

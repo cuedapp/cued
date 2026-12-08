@@ -44,6 +44,7 @@ type Item = {
   available: boolean;
   strmAvailable: boolean;
   strmPending: boolean;
+  strmManageable: boolean;
   m3uAvailable: boolean;
   contentRatingAge?: number | null;
 };
@@ -475,7 +476,7 @@ function RecommendationGridItem({
   const t = useTranslations("Recommendations");
   const liked = item.sourceTitles.filter((source) => source.reason === "liked");
   const watched = item.sourceTitles.filter((source) => source.reason === "watched");
-  const hasRequest = requestable || item.m3uAvailable;
+  const hasRequest = requestable || item.m3uAvailable || item.strmManageable || item.strmPending;
   return (
     <RecommendationGridCard
       item={item}
@@ -509,6 +510,7 @@ function RecommendationGridItem({
               strmAvailable: item.m3uAvailable && !item.available && !item.strmAvailable && !item.strmPending,
               strmAlreadyAvailable: item.strmAvailable,
               strmImportPending: item.strmPending,
+              strmManageable: item.strmManageable,
               initialState: item.available ? "available" : initialState,
             }
           : undefined

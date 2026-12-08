@@ -10,6 +10,14 @@ Milestones [1–21](ROADMAP-HISTORY.md) are shipped. Milestone 22 — Private wa
 is approved and next. Ten further features are approved but not yet scheduled;
 see the [approved roadmap](#approved-roadmap) for scope and remaining questions.
 
+The project owner separately approved [movie STRM management](#movie-strm-management-approved-enhancement). It does not change Milestone 22's scope or scheduling.
+
+### Movie STRM management (approved enhancement)
+
+- Administrators can change the M3U Editor source in place or confirm removal of a movie's shared STRM pointer from the movie detail page and the card's download control.
+- New Cued movie requests are tracked. An administrator can explicitly adopt one verified existing M3U Editor pointer; ambiguous or unrelated files are not changed.
+- Keep Radarr requests and downloads independent. This enhancement does not change series management or grant regular users permission to modify a shared STRM pointer.
+
 ## Approved roadmap
 
 **Approval:** The project owner approved the eleven user and administrator

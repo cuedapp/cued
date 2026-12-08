@@ -282,6 +282,47 @@ export const managedStrmSeries = pgTable(
   (table) => [uniqueIndex("managed_strm_series_integration_tmdb_idx").on(table.integrationId, table.tmdbId)],
 );
 
+type StagedMovieWrite = { stagingId: string; identity: string };
+export type ManagedStrmMovieWrite = StagedMovieWrite &
+  ({ kind: "create" } | { kind: "switch"; previousIdentity: string; externalId: string; streamFingerprint: string });
+
+export const managedStrmMovies = pgTable(
+  "managed_strm_movies",
+  {
+    integrationId: uuid("integration_id")
+      .notNull()
+      .references(() => integrations.id, { onDelete: "cascade" }),
+    tmdbId: integer("tmdb_id").notNull(),
+    externalId: text("external_id").notNull(),
+    relativePath: text("relative_path").notNull(),
+    streamFingerprint: text("stream_fingerprint").notNull(),
+    requesterId: uuid("requester_id").references(() => users.id, { onDelete: "set null" }),
+    revision: uuid("revision").notNull().defaultRandom(),
+    publishedIdentity: text("published_identity"),
+    pendingWrite: jsonb("pending_write").$type<ManagedStrmMovieWrite>(),
+  },
+  (table) => [
+    uniqueIndex("managed_strm_movies_integration_tmdb_idx").on(table.integrationId, table.tmdbId),
+    uniqueIndex("managed_strm_movies_relative_path_idx").on(table.relativePath),
+  ],
+);
+
+export const managedStrmMovieRemovals = pgTable(
+  "managed_strm_movie_removals",
+  {
+    integrationId: uuid("integration_id")
+      .notNull()
+      .references(() => integrations.id, { onDelete: "cascade" }),
+    tmdbId: integer("tmdb_id").notNull(),
+    revision: text("revision").notNull(),
+    managedRevision: uuid("managed_revision").notNull(),
+    relativePath: text("relative_path").notNull(),
+    refreshJellyfin: boolean("refresh_jellyfin").notNull(),
+    completed: boolean("completed").notNull().default(false),
+  },
+  (table) => [uniqueIndex("managed_strm_movie_removals_integration_tmdb_idx").on(table.integrationId, table.tmdbId)],
+);
+
 export const sessions = pgTable("sessions", {
   id: uuid("id").primaryKey().defaultRandom(),
   userId: uuid("user_id")
@@ -730,3 +771,5 @@ export type UserMediaState = typeof userMediaStates.$inferSelect;
 export type IntegrationSyncRun = typeof integrationSyncRuns.$inferSelect;
 export type JobRun = typeof jobRuns.$inferSelect;
 export type ManagedStrmSeries = typeof managedStrmSeries.$inferSelect;
+export type ManagedStrmMovie = typeof managedStrmMovies.$inferSelect;
+export type ManagedStrmMovieRemoval = typeof managedStrmMovieRemovals.$inferSelect;

@@ -16,6 +16,7 @@ import { PageIntro } from "@/components/page-intro";
 import { EmptyState } from "@/components/empty-state";
 import { HorizontalMediaCard } from "@/components/horizontal-media-card";
 import { RequestHistory, type HistoricRequest } from "./request-history";
+import { StrmImportError } from "@/components/strm-import-error";
 import { LoadMoreList } from "@/components/load-more-list";
 
 export default async function RequestsPage() {
@@ -189,7 +190,9 @@ export default async function RequestsPage() {
                   }
                   footer={
                     request.error ? (
-                      <p className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{request.error}</p>
+                      <p className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                        <StrmImportError reason={request.error} />
+                      </p>
                     ) : undefined
                   }
                 >

@@ -1,4 +1,5 @@
 import "server-only";
+import { isContentRatingRestricted } from "@/lib/content-rating";
 import { sql } from "@/server/db/client";
 import { AppInfoService } from "./app-info.service";
 import { HealthService } from "./health.service";
@@ -91,18 +92,23 @@ export const userDirectoryService = new UserDirectoryService(jellyfinRepository,
 const tmdbClient = new TmdbClient();
 export const tmdbIntegrationService = new TmdbIntegrationService(tmdbRepository, encryption, tmdbClient);
 const strmRoot = env.NODE_ENV === "production" ? "/strm" : "./data/strm";
-export const m3uEditorIntegrationService = new M3uEditorIntegrationService(
+export const m3uEditorIntegrationService: M3uEditorIntegrationService = new M3uEditorIntegrationService(
   m3uEditorRepository,
   encryption,
   new M3uEditorClient(),
   new StrmFileService(strmRoot),
   () => jellyfinIntegrationService.refreshLibrary(),
+  async (userId, tmdbId, maximumAge, locale) => {
+    const { rating } = await tmdbMetadataService.getRatedTitle(userId, "movie", tmdbId, locale);
+    return !isContentRatingRestricted(rating?.age, maximumAge);
+  },
+  async (tmdbId, locale) => (await tmdbMetadataService.getTitleMetadata("movie", tmdbId, locale)).originalTitle,
 );
 export const inAppNotificationService = new InAppNotificationService(
   inAppNotificationRepository,
   notificationRepository,
 );
-export const tmdbMetadataService = new TmdbMetadataService(
+export const tmdbMetadataService: TmdbMetadataService = new TmdbMetadataService(
   tmdbRepository,
   tmdbIntegrationService,
   tmdbClient,

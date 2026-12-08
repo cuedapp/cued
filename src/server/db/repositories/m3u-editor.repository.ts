@@ -1,16 +1,25 @@
 import "server-only";
+import { removedBeforeImport } from "@/lib/strm-import";
 import { and, desc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { db } from "@/server/db/client";
 import {
   externalMediaAvailability,
   integrations,
   jobRuns,
+  managedStrmMovieRemovals,
+  managedStrmMovies,
   managedStrmSeries,
   mediaLibraries,
   userLibraryAccess,
   users,
 } from "@/server/db/schema";
-import type { ManagedStrmEpisode, ManagedStrmSeries } from "@/server/db/schema";
+import type {
+  Integration,
+  ManagedStrmEpisode,
+  ManagedStrmMovie,
+  ManagedStrmMovieRemoval,
+  ManagedStrmSeries,
+} from "@/server/db/schema";
 import type { M3uEditorTitle } from "@/server/integrations/m3u-editor/provider";
 
 export interface M3uEditorConfiguration extends Record<string, unknown> {
@@ -36,6 +45,18 @@ export type AvailabilityRunSummary = Record<string, number> & {
 export class M3uEditorRepository {
   getIntegration() {
     return db.query.integrations.findFirst({ where: eq(integrations.provider, "m3u-editor") });
+  }
+
+  movieStrm(tmdbId: number) {
+    return new MovieStrmRepository(tmdbId, db);
+  }
+
+  withMovieStrmLock<T>(tmdbId: number, work: (movie: MovieStrmRepository) => Promise<T>) {
+    return db.transaction(async (tx) => {
+      // The lock spans route bundles and processes sharing the installation.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext('cued.movie-strm'), ${tmdbId}::int)`);
+      return work(new MovieStrmRepository(tmdbId, tx, true));
+    });
   }
   getActiveAvailabilityRun() {
     return db.query.jobRuns.findFirst({
@@ -182,43 +203,68 @@ export class M3uEditorRepository {
       .where(and(eq(integrations.provider, "m3u-editor"), eq(externalMediaAvailability.mediaType, "series")))
       .orderBy(externalMediaAvailability.tmdbId, externalMediaAvailability.title);
   }
-  async save(input: {
-    baseUrl: string;
-    encryptedPassword: string;
-    encryptedApiToken: string;
-    configuration: M3uEditorConfiguration;
-  }) {
-    const now = new Date();
-    const [row] = await db
-      .insert(integrations)
-      .values({
-        provider: "m3u-editor",
+  async save(
+    input: {
+      baseUrl: string;
+      encryptedPassword: string;
+      encryptedApiToken: string;
+      configuration: M3uEditorConfiguration;
+    },
+    rewritePlaybackPointers: (trackedPaths: ReadonlyMap<string, string | null>) => Promise<void>,
+  ) {
+    return db.transaction(async (tx) => {
+      // Movie mutations take FOR SHARE on this same row. Keep the write lock
+      // until the filesystem rewrite finishes, using only this transaction.
+      const [previous] = await tx
+        .select()
+        .from(integrations)
+        .where(eq(integrations.provider, "m3u-editor"))
+        .for("update");
+      const now = new Date();
+      const connection = {
         baseUrl: input.baseUrl,
         encryptedApiKey: input.encryptedPassword,
         encryptedApiToken: input.encryptedApiToken,
-        serverName: "M3U Editor",
-        status: "healthy",
-        lastCheckedAt: now,
         configuration: input.configuration,
+        lastCheckedAt: now,
         updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: integrations.provider,
-        set: {
-          baseUrl: input.baseUrl,
-          encryptedApiKey: input.encryptedPassword,
-          encryptedApiToken: input.encryptedApiToken,
-          configuration: input.configuration,
-          status: "healthy",
-          lastCheckedAt: now,
-          lastError: null,
-          consecutiveFailures: 0,
-          failureStartedAt: null,
-          updatedAt: now,
-        },
-      })
-      .returning();
-    return row!;
+      };
+      const [row] = await tx
+        .insert(integrations)
+        .values({ ...connection, provider: "m3u-editor", serverName: "M3U Editor", status: "healthy" })
+        .onConflictDoUpdate({
+          target: integrations.provider,
+          set: { ...connection, status: "healthy", lastError: null, consecutiveFailures: 0, failureStartedAt: null },
+        })
+        .returning();
+      if (previous && !sameCatalogue(previous, connection)) {
+        await tx.delete(externalMediaAvailability).where(eq(externalMediaAvailability.integrationId, previous.id));
+      }
+      const saved = row!;
+      const movies = await tx
+        .select({
+          relativePath: managedStrmMovies.relativePath,
+          streamFingerprint: managedStrmMovies.streamFingerprint,
+          busy: sql<boolean>`${managedStrmMovies.pendingWrite} is not null or ${managedStrmMovieRemovals.tmdbId} is not null`,
+        })
+        .from(managedStrmMovies)
+        .leftJoin(
+          managedStrmMovieRemovals,
+          and(
+            eq(managedStrmMovieRemovals.integrationId, managedStrmMovies.integrationId),
+            eq(managedStrmMovieRemovals.tmdbId, managedStrmMovies.tmdbId),
+            eq(managedStrmMovieRemovals.managedRevision, managedStrmMovies.revision),
+            eq(managedStrmMovieRemovals.completed, false),
+          ),
+        )
+        .where(eq(managedStrmMovies.integrationId, saved.id));
+      const trackedPaths = new Map<string, string | null>();
+      // Active intents pin the exact file identity. Null shields their paths
+      // from both the direct rewrite and the legacy directory walk.
+      for (const movie of movies) trackedPaths.set(movie.relativePath, movie.busy ? null : movie.streamFingerprint);
+      await rewritePlaybackPointers(trackedPaths);
+      return saved;
+    });
   }
   async setHealth(id: string, status: "healthy" | "degraded", error?: string) {
     const now = new Date();
@@ -254,8 +300,11 @@ export class M3uEditorRepository {
       })
       .where(eq(integrations.id, id));
   }
-  async replaceAvailability(integrationId: string, titles: M3uEditorTitle[]): Promise<AvailabilityRunSummary> {
+  async replaceAvailability(expected: Integration, titles: M3uEditorTitle[]): Promise<AvailabilityRunSummary> {
     return db.transaction(async (tx) => {
+      const integrationId = expected.id;
+      const [current] = await tx.select().from(integrations).where(eq(integrations.id, integrationId)).for("update");
+      if (!current || !sameCatalogue(current, expected)) throw new Error("M3U Editor settings changed during refresh");
       const existing = await tx
         .select({ mediaType: externalMediaAvailability.mediaType, externalId: externalMediaAvailability.externalId })
         .from(externalMediaAvailability)
@@ -303,15 +352,27 @@ export class M3uEditorRepository {
       return summary;
     });
   }
-  async getAvailable(userId: string, titles: Array<{ id: number; type: "movie" | "series" }>) {
+  async getStrmTitles(userId: string, titles: Array<{ id: number; type: "movie" | "series" }>) {
+    const offers = new Set<string>();
+    const managed = new Set<string>();
+    const empty = { offers, managed, canManageMovies: false };
+    if (!titles.length) return empty;
     const integration = await this.getIntegration();
-    if (!integration) return new Set<string>();
+    if (!integration) return empty;
     const config = integration.configuration as unknown as M3uEditorConfiguration;
     const libraryIds = [...new Set([...(config.movieLibraryIds ?? []), ...(config.seriesLibraryIds ?? [])])];
-    if (!libraryIds.length) return new Set<string>();
+    if (!libraryIds.length) return empty;
     const accessRows = await db
-      .select({ libraryId: userLibraryAccess.libraryId })
+      .select({
+        libraryId: userLibraryAccess.libraryId,
+        selected: mediaLibraries.selected,
+        role: users.role,
+        disabled: users.disabled,
+        accessEnabled: users.accessEnabled,
+      })
       .from(userLibraryAccess)
+      .innerJoin(users, eq(users.id, userLibraryAccess.userId))
+      .innerJoin(mediaLibraries, eq(mediaLibraries.id, userLibraryAccess.libraryId))
       .where(
         and(
           eq(userLibraryAccess.userId, userId),
@@ -319,27 +380,43 @@ export class M3uEditorRepository {
           inArray(userLibraryAccess.libraryId, libraryIds),
         ),
       );
-    const access = new Set(accessRows.map((row) => row.libraryId));
-    const movieIds = (config.movieLibraryIds ?? []).some((id) => access.has(id))
-      ? titles.filter((item) => item.type === "movie").map((item) => item.id)
-      : [];
-    const seriesIds = (config.seriesLibraryIds ?? []).some((id) => access.has(id))
+    const movieAccess = accessRows.find(
+      (row) => row.selected && row.accessEnabled && !row.disabled && config.movieLibraryIds?.includes(row.libraryId),
+    );
+    const movieIds = movieAccess ? titles.filter((item) => item.type === "movie").map((item) => item.id) : [];
+    const seriesIds = accessRows.some((row) => config.seriesLibraryIds?.includes(row.libraryId))
       ? titles.filter((item) => item.type === "series").map((item) => item.id)
       : [];
-    if (!movieIds.length && !seriesIds.length) return new Set<string>();
+    if (!movieIds.length && !seriesIds.length) return empty;
     const scope = or(
-      ...(movieIds.length
-        ? [and(eq(externalMediaAvailability.mediaType, "movie"), inArray(externalMediaAvailability.tmdbId, movieIds))]
-        : []),
-      ...(seriesIds.length
-        ? [and(eq(externalMediaAvailability.mediaType, "series"), inArray(externalMediaAvailability.tmdbId, seriesIds))]
-        : []),
+      movieIds.length
+        ? and(eq(externalMediaAvailability.mediaType, "movie"), inArray(externalMediaAvailability.tmdbId, movieIds))
+        : undefined,
+      seriesIds.length
+        ? and(eq(externalMediaAvailability.mediaType, "series"), inArray(externalMediaAvailability.tmdbId, seriesIds))
+        : undefined,
     );
-    const rows = await db
-      .select({ type: externalMediaAvailability.mediaType, tmdbId: externalMediaAvailability.tmdbId })
-      .from(externalMediaAvailability)
-      .where(and(eq(externalMediaAvailability.integrationId, integration.id), scope));
-    return new Set(rows.map((row) => `${row.type}:${row.tmdbId}`));
+    const [availableRows, managedRows] = await Promise.all([
+      db
+        .selectDistinct({ type: externalMediaAvailability.mediaType, tmdbId: externalMediaAvailability.tmdbId })
+        .from(externalMediaAvailability)
+        .where(and(eq(externalMediaAvailability.integrationId, integration.id), scope)),
+      movieIds.length
+        ? db
+            .select({ tmdbId: managedStrmMovies.tmdbId })
+            .from(managedStrmMovies)
+            .where(
+              and(
+                eq(managedStrmMovies.integrationId, integration.id),
+                inArray(managedStrmMovies.tmdbId, movieIds),
+                sql`(${managedStrmMovies.pendingWrite}->>'kind') IS DISTINCT FROM 'create'`,
+              ),
+            )
+        : [],
+    ]);
+    for (const row of availableRows) offers.add(`${row.type}:${row.tmdbId}`);
+    for (const row of managedRows) managed.add(`movie:${row.tmdbId}`);
+    return { offers, managed, canManageMovies: movieAccess?.role === "admin" };
   }
   counts(integrationId: string) {
     return db
@@ -482,17 +559,28 @@ export class M3uEditorRepository {
       .where(and(eq(jobRuns.status, "pending"), inArray(jobRuns.jobName, names)));
     return new Set(rows.map((row) => row.jobName.replace("strm-jellyfin-import:", "")));
   }
+  async isJellyfinImportPending(id: number) {
+    const [job] = await db
+      .select({ id: jobRuns.id })
+      .from(jobRuns)
+      .where(and(eq(jobRuns.id, id), eq(jobRuns.status, "pending")));
+    return Boolean(job);
+  }
   completeJellyfinImport(id: number) {
     return db
       .update(jobRuns)
       .set({ status: "completed", finishedAt: new Date(), error: null })
-      .where(eq(jobRuns.id, id));
+      .where(and(eq(jobRuns.id, id), eq(jobRuns.status, "pending")))
+      .returning({ id: jobRuns.id })
+      .then(([job]) => Boolean(job));
   }
   failJellyfinImport(id: number, error: string) {
     return db
       .update(jobRuns)
       .set({ status: "failed", finishedAt: new Date(), error: error.slice(0, 1_000) })
-      .where(eq(jobRuns.id, id));
+      .where(and(eq(jobRuns.id, id), eq(jobRuns.status, "pending")))
+      .returning({ id: jobRuns.id })
+      .then(([job]) => Boolean(job));
   }
   private async getAccessContext(userId: string, type: "movie" | "series") {
     const integration = await this.getIntegration();
@@ -513,6 +601,152 @@ export class M3uEditorRepository {
       .limit(1);
     return access ? { integration, config } : undefined;
   }
+}
+
+type MovieDatabase = Pick<typeof db, "delete" | "insert" | "select" | "update" | "query">;
+export interface MovieStrmAccess {
+  integration: Integration;
+  config: M3uEditorConfiguration;
+  maximumAge: number | null;
+}
+
+export interface MovieStrmSource {
+  id: string;
+  externalId: string;
+  title: string;
+  groupName: string | null;
+  containerExtension: string | null;
+}
+
+export class MovieStrmRepository {
+  constructor(
+    private readonly tmdbId: number,
+    private readonly database: MovieDatabase,
+    private readonly locked = false,
+  ) {}
+
+  async getAccess(userId: string, adminOnly: boolean): Promise<MovieStrmAccess | undefined> {
+    const lookup = this.database.select().from(integrations).where(eq(integrations.provider, "m3u-editor")).limit(1);
+    const [integration] = await (this.locked ? lookup.for("share") : lookup);
+    if (!integration) return undefined;
+    const config = integration.configuration as unknown as M3uEditorConfiguration;
+    if (!config.movieLibraryIds?.length) return undefined;
+    const [user] = await this.database
+      .select({ maximumAge: users.maximumContentRatingAge })
+      .from(userLibraryAccess)
+      .innerJoin(users, eq(users.id, userLibraryAccess.userId))
+      .innerJoin(mediaLibraries, eq(mediaLibraries.id, userLibraryAccess.libraryId))
+      .where(
+        and(
+          eq(users.id, userId),
+          eq(users.disabled, false),
+          eq(users.accessEnabled, true),
+          adminOnly ? eq(users.role, "admin") : undefined,
+          eq(userLibraryAccess.accessible, true),
+          eq(mediaLibraries.selected, true),
+          inArray(mediaLibraries.id, config.movieLibraryIds),
+        ),
+      )
+      .limit(1);
+    return user ? { integration, config, maximumAge: user.maximumAge } : undefined;
+  }
+
+  async getManaged(integrationId: string): Promise<ManagedStrmMovie | undefined> {
+    const [row] = await this.database.select().from(managedStrmMovies).where(this.managedKey(integrationId));
+    return row;
+  }
+
+  getSources(integrationId: string, sourceId?: string): Promise<MovieStrmSource[]> {
+    return this.database
+      .select({
+        id: externalMediaAvailability.id,
+        externalId: externalMediaAvailability.externalId,
+        title: externalMediaAvailability.title,
+        groupName: externalMediaAvailability.groupName,
+        containerExtension: externalMediaAvailability.containerExtension,
+      })
+      .from(externalMediaAvailability)
+      .where(
+        and(
+          eq(externalMediaAvailability.integrationId, integrationId),
+          eq(externalMediaAvailability.mediaType, "movie"),
+          eq(externalMediaAvailability.tmdbId, this.tmdbId),
+          sourceId === undefined ? undefined : eq(externalMediaAvailability.id, sourceId),
+        ),
+      )
+      .orderBy(externalMediaAvailability.groupName, externalMediaAvailability.title);
+  }
+
+  async register(movie: Omit<ManagedStrmMovie, "tmdbId">) {
+    await this.database.insert(managedStrmMovies).values({ ...movie, tmdbId: this.tmdbId });
+  }
+
+  async updateManaged(
+    integrationId: string,
+    changes: Partial<
+      Pick<ManagedStrmMovie, "externalId" | "streamFingerprint" | "revision" | "publishedIdentity" | "pendingWrite">
+    >,
+  ) {
+    await this.database.update(managedStrmMovies).set(changes).where(this.managedKey(integrationId));
+  }
+
+  async enqueueImport(requesterId: string) {
+    const jobName = importJobName("movie", this.tmdbId);
+    const pending = await this.database.query.jobRuns.findFirst({
+      where: and(eq(jobRuns.jobName, jobName), eq(jobRuns.status, "pending")),
+    });
+    if (!pending) await this.database.insert(jobRuns).values({ jobName, requesterId, status: "pending" });
+  }
+
+  async getRemoval(integrationId: string): Promise<ManagedStrmMovieRemoval | undefined> {
+    const [row] = await this.database.select().from(managedStrmMovieRemovals).where(this.removalKey(integrationId));
+    return row;
+  }
+
+  async prepareRemoval(
+    integrationId: string,
+    removal: Pick<ManagedStrmMovieRemoval, "revision" | "managedRevision" | "relativePath" | "refreshJellyfin">,
+  ) {
+    const values = { ...removal, completed: false };
+    await this.database
+      .insert(managedStrmMovieRemovals)
+      .values({ ...values, integrationId, tmdbId: this.tmdbId })
+      .onConflictDoUpdate({
+        target: [managedStrmMovieRemovals.integrationId, managedStrmMovieRemovals.tmdbId],
+        set: values,
+      });
+  }
+
+  async completeRemoval(integrationId: string) {
+    await this.database.update(managedStrmMovieRemovals).set({ completed: true }).where(this.removalKey(integrationId));
+    await this.database.delete(managedStrmMovies).where(this.managedKey(integrationId));
+    await this.database
+      .update(jobRuns)
+      .set({ status: "failed", finishedAt: new Date(), error: removedBeforeImport })
+      .where(and(eq(jobRuns.jobName, importJobName("movie", this.tmdbId)), eq(jobRuns.status, "pending")));
+  }
+
+  private removalKey(integrationId: string) {
+    return and(
+      eq(managedStrmMovieRemovals.integrationId, integrationId),
+      eq(managedStrmMovieRemovals.tmdbId, this.tmdbId),
+    );
+  }
+
+  private managedKey(integrationId: string) {
+    return and(eq(managedStrmMovies.integrationId, integrationId), eq(managedStrmMovies.tmdbId, this.tmdbId));
+  }
+}
+
+type CatalogueConnection = Pick<Integration, "baseUrl" | "encryptedApiKey" | "configuration">;
+
+function sameCatalogue(a: CatalogueConnection, b: CatalogueConnection) {
+  return (
+    a.baseUrl === b.baseUrl &&
+    a.encryptedApiKey === b.encryptedApiKey &&
+    a.configuration.username === b.configuration.username &&
+    a.configuration.playlistUuid === b.configuration.playlistUuid
+  );
 }
 
 function isMissingRequesterColumn(error: unknown) {

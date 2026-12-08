@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { PageIntro } from "@/components/page-intro";
 import { LoadMoreList } from "@/components/load-more-list";
 import { EmptyState } from "@/components/empty-state";
+import { StrmImportError } from "@/components/strm-import-error";
 import { Card, CardContent } from "@/components/ui/card";
 import { Link } from "@/i18n/navigation";
 import { formatRelativeDateTime } from "@/lib/date-time";
@@ -148,7 +149,7 @@ export default async function ActivityPage({ searchParams }: { searchParams: Pro
                     </div>
                     {run.error && (
                       <p className="mt-3 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                        {run.error}
+                        {run.kind === "strm" ? <StrmImportError reason={run.error} /> : run.error}
                       </p>
                     )}
                     <time className="mt-3 block text-xs text-muted-foreground" dateTime={run.startedAt.toISOString()}>

@@ -2,11 +2,13 @@ import "server-only";
 import path from "node:path";
 import type { SecretEncryption } from "@/server/security/encryption";
 import type { M3uEditorEpisode, M3uEditorProvider } from "@/server/integrations/m3u-editor/provider";
-import type { ManagedStrmEpisode } from "@/server/db/schema";
+import type { Integration, ManagedStrmEpisode } from "@/server/db/schema";
 import type { M3uEditorConfiguration, M3uEditorRepository } from "@/server/db/repositories/m3u-editor.repository";
 import { buildM3uEditorStreamUrl } from "@/server/integrations/m3u-editor/stream-url";
 import { logger } from "@/lib/logger";
-import { safeMediaName, type StrmEntry, type StrmFileService } from "./strm-file.service";
+import type { StrmEntry, StrmFileService } from "./strm-file.service";
+import { safeMediaName } from "./strm-file-name";
+import { MovieStrmService, type MovieCanonicalTitle, type MovieContentAllowed } from "./movie-strm.service";
 
 export interface StrmSeriesOverview {
   managed: Array<{
@@ -32,6 +34,7 @@ export interface StrmSeriesOverview {
 export class M3uEditorIntegrationService {
   private refreshPromise: Promise<void> | undefined;
   private seriesWork: Promise<void> = Promise.resolve();
+  private readonly movies: MovieStrmService;
 
   constructor(
     private repository: M3uEditorRepository,
@@ -39,7 +42,17 @@ export class M3uEditorIntegrationService {
     private provider: M3uEditorProvider,
     private strmFiles: StrmFileService,
     private refreshJellyfin: () => Promise<void>,
-  ) {}
+    allowsMovieContent: MovieContentAllowed,
+    movieCanonicalTitle: MovieCanonicalTitle,
+  ) {
+    this.movies = new MovieStrmService(
+      repository,
+      strmFiles.movies,
+      refreshJellyfin,
+      allowsMovieContent,
+      movieCanonicalTitle,
+    );
+  }
   async getOverview() {
     const [integration, libraries] = await Promise.all([
       this.repository.getIntegration(),
@@ -80,20 +93,21 @@ export class M3uEditorIntegrationService {
   }
   async testConfiguration(input: { baseUrl: string; username: string; password?: string; apiToken?: string }) {
     const existing = await this.repository.getIntegration();
-    const connection = await this.resolveConnection(input);
-    const apiToken = await this.resolveApiToken(input);
-    const checksSavedConnection = Boolean(
-      existing && existing.baseUrl === connection.baseUrl && !input.password?.trim() && !input.apiToken?.trim(),
-    );
+    const suppliedPassword = input.password?.trim();
+    const suppliedApiToken = input.apiToken?.trim();
+    const connection = this.resolveConnection(input, existing?.encryptedApiKey, suppliedPassword);
+    const apiToken = this.resolveApiToken(existing?.encryptedApiToken, suppliedApiToken);
+    const checksSavedConnection =
+      existing && existing.baseUrl === connection.baseUrl && !suppliedPassword && !suppliedApiToken;
     try {
       await this.provider.authenticate(connection);
       const playlists = await this.provider.getPlaylists(connection.baseUrl, apiToken);
-      if (checksSavedConnection) await this.repository.setHealth(existing!.id, "healthy");
+      if (checksSavedConnection) await this.repository.setHealth(existing.id, "healthy");
       return playlists;
     } catch (error) {
       if (checksSavedConnection)
         await this.repository.setHealth(
-          existing!.id,
+          existing.id,
           "degraded",
           error instanceof Error ? error.message : "M3U Editor connection failed",
         );
@@ -116,54 +130,66 @@ export class M3uEditorIntegrationService {
     syncIntervalMinutes?: number;
     strmSeriesUpdateMode?: "manual" | "automatic";
   }) {
-    const connection = await this.resolveConnection(input);
-    const apiToken = await this.resolveApiToken(input);
+    const existing = await this.repository.getIntegration();
+    const suppliedPassword = input.password?.trim();
+    const suppliedApiToken = input.apiToken?.trim();
+    const connection = this.resolveConnection(input, existing?.encryptedApiKey, suppliedPassword);
+    const apiToken = this.resolveApiToken(existing?.encryptedApiToken, suppliedApiToken);
     await this.provider.authenticate(connection);
     const playlists = await this.provider.getPlaylists(connection.baseUrl, apiToken);
     if (!playlists.some((playlist) => playlist.uuid === input.playlistUuid))
       throw new Error("Selected playlist is unavailable");
     if (!this.encryption) throw new Error("Encryption is required");
-    const existing = await this.repository.getIntegration();
-    const encryptedPassword = input.password?.trim()
-      ? this.encryption.encrypt(input.password.trim())
-      : existing?.encryptedApiKey;
-    const encryptedApiToken = input.apiToken?.trim()
-      ? this.encryption.encrypt(input.apiToken.trim())
-      : existing?.encryptedApiToken;
-    if (!encryptedPassword) throw new Error("Password is required");
-    if (!encryptedApiToken) throw new Error("API token is required");
+    const encryptedPassword =
+      reusableCiphertext(this.encryption, existing?.encryptedApiKey, suppliedPassword) ??
+      this.encryption.encrypt(connection.password);
+    const encryptedApiToken =
+      reusableCiphertext(this.encryption, existing?.encryptedApiToken, suppliedApiToken) ??
+      this.encryption.encrypt(apiToken);
     const playbackUsername = input.playbackUsername.trim();
-    const saved = await this.repository.save({
-      baseUrl: connection.baseUrl,
-      encryptedPassword,
-      encryptedApiToken,
-      configuration: {
-        username: connection.username,
-        playbackUsername,
-        playlistUuid: input.playlistUuid,
-        playlists,
-        movieLibraryIds: input.movieLibraryIds,
-        seriesLibraryIds: input.seriesLibraryIds,
-        movieDirectory: input.movieDirectory,
-        seriesDirectory: input.seriesDirectory,
-        refreshPlaylist: input.refreshPlaylist,
-        refreshJellyfin: input.refreshJellyfin,
-        syncIntervalMinutes:
-          input.syncIntervalMinutes ??
-          (existing?.configuration as Partial<M3uEditorConfiguration> | undefined)?.syncIntervalMinutes ??
-          0,
-        strmSeriesUpdateMode:
-          input.strmSeriesUpdateMode ??
-          (existing?.configuration as Partial<M3uEditorConfiguration> | undefined)?.strmSeriesUpdateMode ??
-          "manual",
+    let rewriteFailed = false;
+    const saved = await this.repository.save(
+      {
+        baseUrl: connection.baseUrl,
+        encryptedPassword,
+        encryptedApiToken,
+        configuration: {
+          username: connection.username,
+          playbackUsername,
+          playlistUuid: input.playlistUuid,
+          playlists,
+          movieLibraryIds: input.movieLibraryIds,
+          seriesLibraryIds: input.seriesLibraryIds,
+          movieDirectory: input.movieDirectory,
+          seriesDirectory: input.seriesDirectory,
+          refreshPlaylist: input.refreshPlaylist,
+          refreshJellyfin: input.refreshJellyfin,
+          syncIntervalMinutes:
+            input.syncIntervalMinutes ??
+            (existing?.configuration as Partial<M3uEditorConfiguration> | undefined)?.syncIntervalMinutes ??
+            0,
+          strmSeriesUpdateMode:
+            input.strmSeriesUpdateMode ??
+            (existing?.configuration as Partial<M3uEditorConfiguration> | undefined)?.strmSeriesUpdateMode ??
+            "manual",
+        },
       },
-    });
-    await this.strmFiles.rewritePlaybackUsername({
-      directories: [input.movieDirectory, input.seriesDirectory],
-      baseUrl: connection.baseUrl,
-      playlistUuid: input.playlistUuid,
-      playbackUsername,
-    });
+      async (trackedMoviePaths) => {
+        try {
+          await this.strmFiles.rewritePlaybackUsername({
+            directories: [input.movieDirectory, input.seriesDirectory],
+            baseUrl: connection.baseUrl,
+            playlistUuid: input.playlistUuid,
+            playbackUsername,
+            trackedMoviePaths,
+          });
+        } catch {
+          // Files already rewritten cannot be rolled back with the database.
+          rewriteFailed = true;
+        }
+      },
+    );
+    if (rewriteFailed) throw new Error("M3U Editor playback pointers could not be updated");
     return saved;
   }
   async refresh() {
@@ -181,10 +207,17 @@ export class M3uEditorIntegrationService {
       const integration = await this.repository.getIntegration();
       if (!integration) throw new Error("M3U Editor is not configured");
       const config = integration.configuration as unknown as M3uEditorConfiguration;
-      const connection = await this.resolveConnection({ baseUrl: integration.baseUrl, username: config.username });
+      const connection = this.resolveConnection(
+        { baseUrl: integration.baseUrl, username: config.username },
+        integration.encryptedApiKey,
+      );
       if (config.refreshPlaylist)
-        await this.provider.refreshPlaylist(integration.baseUrl, config.playlistUuid, await this.resolveApiToken({}));
-      const summary = await this.refreshAvailability(integration.id, connection);
+        await this.provider.refreshPlaylist(
+          integration.baseUrl,
+          config.playlistUuid,
+          this.resolveApiToken(integration.encryptedApiToken),
+        );
+      const summary = await this.refreshAvailability(integration, connection);
       await this.queueSeriesWork(() => this.checkSeries(integration, config.strmSeriesUpdateMode === "automatic"));
       await this.repository.completeAvailabilityRun(run.id, summary);
     } catch (error) {
@@ -215,8 +248,8 @@ export class M3uEditorIntegrationService {
     if (!integration) throw new Error("M3U Editor is not configured");
     await this.repository.setSyncInterval(integration.id, minutes);
   }
-  getAvailable(userId: string, titles: Array<{ id: number; type: "movie" | "series" }>) {
-    return this.repository.getAvailable(userId, titles);
+  getStrmTitles(userId: string, titles: Array<{ id: number; type: "movie" | "series" }>) {
+    return this.repository.getStrmTitles(userId, titles);
   }
   getSources(userId: string, type: "movie" | "series", tmdbId: number) {
     return this.repository.getSources(userId, type, tmdbId);
@@ -291,7 +324,10 @@ export class M3uEditorIntegrationService {
       )
         throw new Error("Select a different available secondary series source");
       const config = integration.configuration as unknown as M3uEditorConfiguration;
-      const connection = await this.resolveConnection({ baseUrl: integration.baseUrl, username: config.username });
+      const connection = this.resolveConnection(
+        { baseUrl: integration.baseUrl, username: config.username },
+        integration.encryptedApiKey,
+      );
       const [primary, secondary] = await Promise.all([
         this.provider.getSeriesEpisodes(connection, primaryId),
         secondaryId ? this.provider.getSeriesEpisodes(connection, secondaryId) : Promise.resolve([]),
@@ -362,7 +398,10 @@ export class M3uEditorIntegrationService {
           title: "",
           containerExtension: "",
         }));
-      const connection = await this.resolveConnection({ baseUrl: integration.baseUrl, username: config.username });
+      const connection = this.resolveConnection(
+        { baseUrl: integration.baseUrl, username: config.username },
+        integration.encryptedApiKey,
+      );
       const episodes = await this.getMergedSourceEpisodes(connection, source.externalId, secondaryId);
       if (!episodes.length) throw new Error("No IPTV episodes were returned; existing STRM files were not changed");
       const planned = planEpisodes(episodes, relativeDirectory, title, previous);
@@ -398,15 +437,39 @@ export class M3uEditorIntegrationService {
       return { ...changes, jellyfinRefresh };
     });
   }
+  getMovieStrmManagement(userId: string, tmdbId: number, locale: string) {
+    return this.movies.getManagement(userId, tmdbId, locale);
+  }
+
+  adoptMovieStrm(userId: string, tmdbId: number, locale: string) {
+    return this.movies.adopt(userId, tmdbId, locale);
+  }
+
+  changeMovieStrmSource(userId: string, tmdbId: number, sourceId: string, revision: string, locale: string) {
+    return this.movies.changeSource(userId, tmdbId, sourceId, revision, locale);
+  }
+
+  resumeMovieStrm(userId: string, tmdbId: number, revision: string, locale: string) {
+    return this.movies.resume(userId, tmdbId, revision, locale);
+  }
+
+  removeMovieStrm(userId: string, tmdbId: number, revision: string, locale: string) {
+    return this.movies.remove(userId, tmdbId, revision, locale);
+  }
+
   async createStrmRequest(
     userId: string,
     type: "movie" | "series",
     tmdbId: number,
     sourceId: string,
     canonicalTitle: string,
-    secondarySourceId?: string,
+    secondarySourceId: string | undefined,
+    locale: string,
   ) {
-    if (secondarySourceId && type !== "series") throw new Error("Secondary sources are only valid for series");
+    if (type === "movie") {
+      if (secondarySourceId) throw new Error("Secondary sources are only valid for series");
+      return this.movies.request(userId, tmdbId, sourceId, canonicalTitle, locale);
+    }
     const [target, secondaryTarget] = await Promise.all([
       this.repository.getRequestTarget(userId, type, tmdbId, sourceId),
       secondarySourceId
@@ -423,72 +486,55 @@ export class M3uEditorIntegrationService {
         secondaryTarget.title.externalId === target.title.externalId)
     )
       throw new Error("Select a different secondary source from the same IPTV playlist");
-    const connection = await this.resolveConnection({
-      baseUrl: target.integration.baseUrl,
-      username: target.config.username,
-    });
+    const connection = this.resolveConnection(
+      { baseUrl: target.integration.baseUrl, username: target.config.username },
+      target.integration.encryptedApiKey,
+    );
     const { playlistUuid, playbackUsername } = target.config;
     if (!playlistUuid || !playbackUsername) throw new Error("M3U Editor playback playlist is not configured");
     const officialTitle = safeMediaName(canonicalTitle);
     const folder = safeMediaName(`${officialTitle} [tmdbid-${tmdbId}]`);
-    let files: number;
-    if (type === "movie") {
-      const file = `${folder}.strm`;
-      const streamUrl = buildM3uEditorStreamUrl(
-        connection.baseUrl,
-        "movie",
-        playbackUsername,
-        playlistUuid,
-        target.title.externalId,
-        target.title.containerExtension ?? "mkv",
+    const files = await this.queueSeriesWork(async () => {
+      const existing = await this.repository.getManagedSeries(tmdbId);
+      const existingSourceIds = existing ? [existing.externalId, existing.secondaryExternalId] : [];
+      if (
+        existing &&
+        (existing.playlistUuid !== playlistUuid ||
+          !existingSourceIds.includes(target.title.externalId) ||
+          (secondaryTarget && !existingSourceIds.includes(secondaryTarget.title.externalId)))
+      )
+        throw new Error("This STRM series is already managed from another source or playlist");
+      const primaryId = existing?.externalId ?? target.title.externalId;
+      const secondaryId = existing?.secondaryExternalId ?? secondaryTarget?.title.externalId ?? null;
+      if (secondaryId === primaryId) throw new Error("Select a different secondary source from the same IPTV playlist");
+      const relativeDirectory =
+        existing?.relativeDirectory ?? path.posix.join(target.config.seriesDirectory || "series", folder);
+      const episodes = await this.getMergedSourceEpisodes(connection, primaryId, secondaryId);
+      if (!episodes.length) throw new Error("No IPTV episodes were returned for this series");
+      const planned = planEpisodes(
+        episodes,
+        relativeDirectory,
+        existing?.title ?? officialTitle,
+        existing?.writtenEpisodes ?? [],
       );
-      files = await this.strmFiles.write([
-        { relativePath: `${target.config.movieDirectory || "movies"}/${folder}/${file}`, streamUrl },
-      ]);
-    } else {
-      files = await this.queueSeriesWork(async () => {
-        const existing = await this.repository.getManagedSeries(tmdbId);
-        const existingSourceIds = existing ? [existing.externalId, existing.secondaryExternalId] : [];
-        if (
-          existing &&
-          (existing.playlistUuid !== playlistUuid ||
-            !existingSourceIds.includes(target.title.externalId) ||
-            (secondaryTarget && !existingSourceIds.includes(secondaryTarget.title.externalId)))
-        )
-          throw new Error("This STRM series is already managed from another source or playlist");
-        const primaryId = existing?.externalId ?? target.title.externalId;
-        const secondaryId = existing?.secondaryExternalId ?? secondaryTarget?.title.externalId ?? null;
-        if (secondaryId === primaryId)
-          throw new Error("Select a different secondary source from the same IPTV playlist");
-        const relativeDirectory =
-          existing?.relativeDirectory ?? path.posix.join(target.config.seriesDirectory || "series", folder);
-        const episodes = await this.getMergedSourceEpisodes(connection, primaryId, secondaryId);
-        if (!episodes.length) throw new Error("No IPTV episodes were returned for this series");
-        const planned = planEpisodes(
-          episodes,
-          relativeDirectory,
-          existing?.title ?? officialTitle,
-          existing?.writtenEpisodes ?? [],
-        );
-        await this.strmFiles.reconcile(this.streamEntries(planned, connection.baseUrl, target.config));
-        await this.repository.saveManagedSeries({
-          integrationId: target.integration.id,
-          tmdbId,
-          externalId: primaryId,
-          secondaryExternalId: secondaryId,
-          playlistUuid,
-          title: existing?.title ?? officialTitle,
-          relativeDirectory,
-          requesterId: existing?.requesterId ?? userId,
-          writtenEpisodes: mergeEpisodes(existing?.writtenEpisodes ?? [], planned),
-          availableEpisodes: planned,
-          lastCheckedAt: new Date(),
-          lastSyncedAt: new Date(),
-          lastError: null,
-        });
-        return planned.length;
+      await this.strmFiles.reconcile(this.streamEntries(planned, connection.baseUrl, target.config));
+      await this.repository.saveManagedSeries({
+        integrationId: target.integration.id,
+        tmdbId,
+        externalId: primaryId,
+        secondaryExternalId: secondaryId,
+        playlistUuid,
+        title: existing?.title ?? officialTitle,
+        relativeDirectory,
+        requesterId: existing?.requesterId ?? userId,
+        writtenEpisodes: mergeEpisodes(existing?.writtenEpisodes ?? [], planned),
+        availableEpisodes: planned,
+        lastCheckedAt: new Date(),
+        lastSyncedAt: new Date(),
+        lastError: null,
       });
-    }
+      return planned.length;
+    });
     await this.repository.enqueueJellyfinImport(userId, type, tmdbId);
     let jellyfinRefresh: "requested" | "disabled" | "failed" = "disabled";
     if (target.config.refreshJellyfin ?? true) {
@@ -501,17 +547,17 @@ export class M3uEditorIntegrationService {
     }
     return { files, jellyfinRefresh };
   }
-  private async checkSeries(
-    integration: { id: string; baseUrl: string; configuration: Record<string, unknown> },
-    automatic: boolean,
-  ) {
+  private async checkSeries(integration: Integration, automatic: boolean) {
     const series = await this.repository.listManagedSeries();
     if (!series.length) return;
     const config = integration.configuration as unknown as M3uEditorConfiguration;
     const sources = new Set(
       (await this.repository.listSeriesSources()).map((item) => `${item.tmdbId}:${item.externalId}`),
     );
-    const connection = await this.resolveConnection({ baseUrl: integration.baseUrl, username: config.username });
+    const connection = this.resolveConnection(
+      { baseUrl: integration.baseUrl, username: config.username },
+      integration.encryptedApiKey,
+    );
     const changedIds: string[] = [];
     for (const item of series) {
       try {
@@ -601,18 +647,18 @@ export class M3uEditorIntegrationService {
     return running;
   }
   private async refreshAvailability(
-    integrationId: string,
+    integration: Integration,
     connection: { baseUrl: string; username: string; password: string },
   ) {
     try {
       const titles = await this.provider.getTitles(connection);
-      const summary = await this.repository.replaceAvailability(integrationId, titles);
-      await this.repository.setHealth(integrationId, "healthy");
+      const summary = await this.repository.replaceAvailability(integration, titles);
+      await this.repository.setHealth(integration.id, "healthy");
       return summary;
     } catch (error) {
       try {
         await this.repository.setHealth(
-          integrationId,
+          integration.id,
           "degraded",
           (error instanceof Error ? error.message : "M3U Editor refresh failed").slice(0, 1_000),
         );
@@ -622,23 +668,35 @@ export class M3uEditorIntegrationService {
       throw error;
     }
   }
-  private async resolveConnection(input: { baseUrl: string; username: string; password?: string }) {
-    const existing = await this.repository.getIntegration();
-    const password =
-      input.password?.trim() ||
-      (existing?.encryptedApiKey && this.encryption ? this.encryption.decrypt(existing.encryptedApiKey) : undefined);
+  private resolveConnection(
+    input: { baseUrl: string; username: string },
+    encryptedPassword: string | null | undefined,
+    suppliedPassword?: string,
+  ) {
+    const password = suppliedPassword || (encryptedPassword && this.encryption?.decrypt(encryptedPassword));
     if (!password) throw new Error("Password is required");
     return { baseUrl: input.baseUrl.replace(/\/+$/, ""), username: input.username.trim(), password };
   }
-  private async resolveApiToken(input: { apiToken?: string }) {
-    const existing = await this.repository.getIntegration();
-    const apiToken =
-      input.apiToken?.trim() ||
-      (existing?.encryptedApiToken && this.encryption
-        ? this.encryption.decrypt(existing.encryptedApiToken)
-        : undefined);
+  private resolveApiToken(encryptedApiToken: string | null | undefined, suppliedApiToken?: string) {
+    const apiToken = suppliedApiToken || (encryptedApiToken && this.encryption?.decrypt(encryptedApiToken));
     if (!apiToken) throw new Error("API token is required");
     return apiToken;
+  }
+}
+
+function reusableCiphertext(
+  encryption: SecretEncryption,
+  ciphertext: string | null | undefined,
+  supplied: string | undefined,
+) {
+  if (!ciphertext) return undefined;
+  if (!supplied) return ciphertext;
+  try {
+    // The catalogue guard compares ciphertext; keep it stable for identical credentials.
+    return encryption.decrypt(ciphertext) === supplied ? ciphertext : undefined;
+  } catch {
+    // A validated replacement may repair an unreadable stored credential.
+    return undefined;
   }
 }
 

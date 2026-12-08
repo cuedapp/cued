@@ -63,6 +63,7 @@ jobs:
       - run: pnpm db:migrate
       - run: pnpm build
       - run: pnpm exec playwright install --with-deps chromium
+      - run: sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /strm
       - run: pnpm test:e2e
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}

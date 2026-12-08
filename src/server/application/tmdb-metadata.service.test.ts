@@ -56,7 +56,11 @@ describe("TmdbMetadataService", () => {
     };
     const m3uEditor = {
       getAccessibleMappedLibraries: vi.fn().mockResolvedValue({ movie: new Set<string>(), series: new Set<string>() }),
-      getAvailable: vi.fn().mockResolvedValue(new Set(["movie:1"])),
+      getStrmTitles: vi.fn().mockResolvedValue({
+        offers: new Set(["movie:1"]),
+        managed: new Set<string>(),
+        canManageMovies: false,
+      }),
       getPendingTitles: vi.fn().mockResolvedValue(new Set(["movie:1"])),
     };
     const service = new TmdbMetadataService(repository as never, {} as never, {} as never, m3uEditor as never);
@@ -69,6 +73,59 @@ describe("TmdbMetadataService", () => {
 
     expect(result.results.map((item) => item.id)).toEqual([1]);
     expect(result.results[0]).toMatchObject({ m3uAvailable: true, strmPending: true, inLibrary: false });
+  });
+
+  it("keeps a registered movie manageable after import timeout without turning it into an available title", async () => {
+    const repository = {
+      getCached: vi.fn(async (key: string) => ({
+        results: key.startsWith("popular:movie")
+          ? [seasonalCandidate(1), seasonalCandidate(2)]
+          : [seasonalCandidate(1, { type: "series" })],
+      })),
+      getAvailableTitles: vi.fn().mockResolvedValue({
+        available: new Set(),
+        strmAvailable: new Set(),
+        watched: new Set(),
+        partiallyWatched: new Set(),
+      }),
+    };
+    const m3uEditor = {
+      getAccessibleMappedLibraries: vi.fn().mockResolvedValue({ movie: new Set(), series: new Set() }),
+      getStrmTitles: vi.fn(async (userId: string) => ({
+        offers: new Set(userId === "no-access" ? [] : ["movie:2", "series:1"]),
+        managed: new Set(userId === "no-access" ? [] : ["movie:1"]),
+        canManageMovies: userId === "admin",
+      })),
+      getPendingTitles: vi
+        .fn()
+        .mockResolvedValueOnce(new Set(["movie:1", "series:1"]))
+        .mockResolvedValue(new Set()),
+    };
+    const service = new TmdbMetadataService(repository as never, {} as never, {} as never, m3uEditor as never);
+    vi.spyOn(service, "getContentGuidance").mockResolvedValue(new Map());
+    const load = async (userId: string) => (await service.getPopularForUser(userId, "en")).results;
+
+    const active = await load("admin");
+    expect(active[0]).toMatchObject({ strmPending: true, strmManageable: true, m3uAvailable: false });
+    expect(active[2]).toMatchObject({ strmPending: true, strmManageable: false, m3uAvailable: true });
+
+    const expired = await load("admin");
+    expect(expired[0]).toMatchObject({
+      available: false,
+      strmAvailable: false,
+      strmPending: false,
+      strmManageable: true,
+      m3uAvailable: false,
+    });
+    expect(expired[1]).toMatchObject({ strmManageable: false, m3uAvailable: true });
+    expect(expired[2]).toMatchObject({ strmPending: false, strmManageable: false, m3uAvailable: true });
+    expect((await load("viewer"))[0]).toMatchObject({ strmManageable: false, m3uAvailable: false });
+    expect((await load("no-access"))[0]).toMatchObject({ strmManageable: false, strmPending: false });
+    expect(m3uEditor.getStrmTitles).toHaveBeenNthCalledWith(2, "admin", [
+      { type: "movie", id: 1 },
+      { type: "movie", id: 2 },
+      { type: "series", id: 1 },
+    ]);
   });
 });
 
@@ -101,9 +158,20 @@ function seasonalHarness(pages: Record<number, TmdbCandidatePage>) {
     getKeywords: vi.fn(async (_token: string, _type: string, id: number) => [{ id: id === 2 ? 8 : 7, name: "Theme" }]),
   };
   const integration = { execute: async <T>(callback: (token: string) => Promise<T>) => callback("token") };
-  const service = new TmdbMetadataService(repository as never, integration as never, provider as never);
+  const m3uEditor = {
+    getAccessibleMappedLibraries: vi.fn().mockResolvedValue({ movie: new Set(), series: new Set() }),
+    getStrmTitles: vi.fn(),
+    getPendingTitles: vi.fn().mockResolvedValue(new Set()),
+  };
+  m3uEditor.getStrmTitles.mockResolvedValue({ offers: new Set(), managed: new Set(), canManageMovies: false });
+  const service = new TmdbMetadataService(
+    repository as never,
+    integration as never,
+    provider as never,
+    m3uEditor as never,
+  );
   const guidance = vi.spyOn(service, "getContentGuidance").mockResolvedValue(new Map());
-  return { service, provider, repository, guidance };
+  return { service, provider, repository, guidance, m3uEditor };
 }
 
 function seasonalCandidate(id: number, overrides: Partial<TmdbCandidate> = {}): TmdbCandidate {
@@ -256,7 +324,7 @@ describe("seasonal sorting and URL filters", () => {
 
 describe("seasonal filter boundaries", () => {
   it("distinguishes STRM library entries, M3U-only sources and restricted titles across overlapping sources", async () => {
-    const { service, guidance, repository } = seasonalHarness({
+    const { service, guidance, repository, m3uEditor } = seasonalHarness({
       1: { page: 1, totalPages: 1, results: [1, 2, 3, 4, 5].map((id) => seasonalCandidate(id)) },
     });
     repository.getAvailableTitles.mockResolvedValue({
@@ -265,7 +333,11 @@ describe("seasonal filter boundaries", () => {
       watched: new Set(),
       partiallyWatched: new Set(),
     });
-    vi.spyOn(service, "getM3uAvailability").mockResolvedValue(new Set(["movie:1", "movie:2", "movie:3", "movie:5"]));
+    m3uEditor.getStrmTitles.mockResolvedValue({
+      offers: new Set(["movie:1", "movie:2", "movie:3", "movie:5"]),
+      managed: new Set(),
+      canManageMovies: false,
+    });
     guidance.mockResolvedValue(
       new Map([["movie:5", { contentRatingAge: 18, restricted: true, genres: [], dailyShow: false }]]),
     );
